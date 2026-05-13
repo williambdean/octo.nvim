@@ -4,7 +4,11 @@ local utils = require "octo.utils"
 
 return function(callback)
   local buffer = utils.get_current_buffer()
-  local cards = buffer.node.projectItems
+  if not buffer then
+    return
+  end
+  local obj = buffer:isIssue() and buffer:issue() or buffer:pullRequest()
+  local cards = obj.projectItems
   if not cards or #cards.nodes == 0 then
     utils.error "Can't find any project v2 cards"
     return
@@ -37,7 +41,7 @@ return function(callback)
       vim.tbl_deep_extend("force", picker_utils.dropdown_opts, {
         fzf_opts = {
           ["--no-multi"] = "", -- TODO this can support multi, maybe.
-          ["--delimiter"] = "' '",
+          ["--delimiter"] = " ",
           ["--with-nth"] = "3..",
         },
         actions = {

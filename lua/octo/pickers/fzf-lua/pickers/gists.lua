@@ -1,13 +1,15 @@
+---@diagnostic disable
 local entry_maker = require "octo.pickers.fzf-lua.entry_maker"
 local fzf = require "fzf-lua"
 local gh = require "octo.gh"
 local graphql = require "octo.gh.graphql"
+local queries = require "octo.gh.queries"
 local navigation = require "octo.navigation"
 local picker_utils = require "octo.pickers.fzf-lua.pickers.utils"
 local previewers = require "octo.pickers.fzf-lua.previewers"
 local utils = require "octo.utils"
 
-local open_gist = function(gist)
+local function open_gist(gist)
   for _, file in ipairs(gist.files) do
     local bufnr = vim.api.nvim_create_buf(true, true)
     if file.text then
@@ -41,33 +43,36 @@ return function(opts)
 
   local formatted_gists = {}
 
-  local get_contents = function(fzf_cb)
-    local query = graphql("gists_query", privacy)
+  local function get_contents(fzf_cb)
+    gh.api.graphql {
+      query = queries.gists,
+      F = { privacy = privacy },
+      paginate = true,
+      jq = ".",
+      opts = {
+        stream_cb = function(output, stderr)
+          if stderr and not utils.is_blank(stderr) then
+            utils.error(stderr)
+          elseif output then
+            local resp = utils.aggregate_pages(output, "data.viewer.gists.nodes")
+            local gists = resp.data.viewer.gists.nodes
 
-    gh.run {
-      args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-      stream_cb = function(output, stderr)
-        if stderr and not utils.is_blank(stderr) then
-          utils.error(stderr)
-        elseif output then
-          local resp = utils.aggregate_pages(output, "data.viewer.gists.nodes")
-          local gists = resp.data.viewer.gists.nodes
+            for _, gist in ipairs(gists) do
+              local entry = entry_maker.gen_from_gist(gist)
 
-          for _, gist in ipairs(gists) do
-            local entry = entry_maker.gen_from_gist(gist)
-
-            if entry ~= nil then
-              formatted_gists[entry.ordinal] = entry
-              fzf_cb(entry.ordinal)
+              if entry ~= nil then
+                formatted_gists[entry.ordinal] = entry
+                fzf_cb(entry.ordinal)
+              end
             end
           end
-        end
 
-        fzf_cb()
-      end,
-      cb = function()
-        fzf_cb()
-      end,
+          fzf_cb()
+        end,
+        cb = function()
+          fzf_cb()
+        end,
+      },
     }
   end
 
@@ -78,7 +83,7 @@ return function(opts)
     fzf_opts = {
       ["--info"] = "default",
       ["--no-multi"] = "",
-      ["--delimiter"] = "' '",
+      ["--delimiter"] = " ",
       ["--with-nth"] = "2..",
     },
     actions = {

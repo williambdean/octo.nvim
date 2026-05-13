@@ -1,12 +1,16 @@
+---@diagnostic disable
 local gh = require "octo.gh"
 local graphql = require "octo.gh.graphql"
+local headers = require "octo.gh.headers"
 local queries = require "octo.gh.queries"
+local parser = require "octo.gh.parser"
 local navigation = require "octo.navigation"
 local previewers = require "octo.pickers.telescope.previewers"
 local entry_maker = require "octo.pickers.telescope.entry_maker"
 local reviews = require "octo.reviews"
 local utils = require "octo.utils"
 local octo_config = require "octo.config"
+local notifications = require "octo.notifications"
 
 local actions = require "telescope.actions"
 local action_set = require "telescope.actions.set"
@@ -34,38 +38,10 @@ local dropdown_opts = require("telescope.themes").get_dropdown {
   previewer = false,
 }
 
-local function get_filter(opts, kind)
-  local filter = ""
-  local allowed_values = {}
-  if kind == "issue" then
-    allowed_values = { "since", "createdBy", "assignee", "mentioned", "labels", "milestone", "states" }
-  elseif kind == "pull_request" then
-    allowed_values = { "baseRefName", "headRefName", "labels", "states" }
-  end
-
-  for _, value in pairs(allowed_values) do
-    if opts[value] then
-      local val
-      if #vim.split(opts[value], ",") > 1 then
-        -- list
-        val = vim.split(opts[value], ",")
-      else
-        -- string
-        val = opts[value]
-      end
-      val = vim.json.encode(val)
-      val = string.gsub(val, '"OPEN"', "OPEN")
-      val = string.gsub(val, '"CLOSED"', "CLOSED")
-      val = string.gsub(val, '"MERGED"', "MERGED")
-      filter = filter .. value .. ":" .. val .. ","
-    end
-  end
-
-  return filter
-end
-
 local function open(command)
+  ---@param prompt_bufnr integer
   return function(prompt_bufnr)
+    ---@diagnostic disable-next-line: redundant-parameter
     local selection = action_state.get_selected_entry(prompt_bufnr)
     actions.close(prompt_bufnr)
     if command == "default" then
@@ -86,6 +62,7 @@ end
 local function open_preview_buffer(command)
   return function(prompt_bufnr)
     actions.close(prompt_bufnr)
+    ---@type integer
     local preview_bufnr = require("telescope.state").get_global_key "last_preview_bufnr"
     if command == "default" then
       vim.cmd(string.format(":buffer %d", preview_bufnr))
@@ -102,7 +79,9 @@ local function open_preview_buffer(command)
 end
 
 local function open_in_browser()
+  ---@param prompt_bufnr integer
   return function(prompt_bufnr)
+    ---@diagnostic disable-next-line: redundant-parameter
     local entry = action_state.get_selected_entry(prompt_bufnr)
     local number
     local repo = entry.repo
@@ -115,9 +94,22 @@ local function open_in_browser()
 end
 
 local function copy_url()
+  ---@param prompt_bufnr integer
   return function(prompt_bufnr)
+    ---@diagnostic disable-next-line: redundant-parameter
     local entry = action_state.get_selected_entry(prompt_bufnr)
     utils.copy_url(entry.obj.url)
+  end
+end
+
+local function copy_sha()
+  ---@param prompt_bufnr integer
+  return function(prompt_bufnr)
+    ---@diagnostic disable-next-line: redundant-parameter
+    local entry = action_state.get_selected_entry(prompt_bufnr)
+    -- Handle different entry structures
+    local sha = entry.obj and entry.obj.sha or entry.value
+    utils.copy_sha(sha)
   end
 end
 
@@ -132,7 +124,7 @@ end
 --- Create a replace function for the picker
 --- @param cb function Callback function to call with the selected entry
 --- @return function Replace function that takes a prompt_bufnr and calls the callback with the selected entry
-local create_replace = function(cb)
+local function create_replace(cb)
   return function(prompt_bufnr, _)
     local selected = action_state.get_selected_entry()
     actions.close(prompt_bufnr)
@@ -140,67 +132,82 @@ local create_replace = function(cb)
   end
 end
 
+---@param opts { repo: string, states: string[], cb: function }
 function M.issues(opts)
   opts = opts or {}
+
   if not opts.states then
-    opts.states = "OPEN"
+    opts.states = { "OPEN" }
   end
-  local filter = get_filter(opts, "issue")
-  if utils.is_blank(opts.repo) then
-    opts.repo = utils.get_remote_name()
+
+  local repo = utils.pop_key(opts, "repo")
+  if utils.is_blank(repo) then
+    repo = utils.get_remote_name()
   end
-  if not opts.repo then
+
+  if not repo then
     utils.error "Cannot find repo"
     return
   end
 
   local replace = opts.cb and create_replace(opts.cb) or open_buffer
+  utils.pop_key(opts, "cb")
 
-  local owner, name = utils.split_repo(opts.repo)
+  local owner, name = utils.split_repo(repo)
   local cfg = octo_config.values
-  local order_by = cfg.issues.order_by
-  local query = graphql("issues_query", owner, name, filter, order_by.field, order_by.direction, { escape = false })
-  utils.info "Fetching issues (this may take a while) ..."
-  gh.run {
-    args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local resp = utils.aggregate_pages(output, "data.repository.issues.nodes")
-        local issues = resp.data.repository.issues.nodes
-        if #issues == 0 then
-          utils.error(string.format("There are no matching issues in %s.", opts.repo))
-          return
-        end
-        local max_number = -1
-        for _, issue in ipairs(issues) do
-          if #tostring(issue.number) > max_number then
-            max_number = #tostring(issue.number)
-          end
-        end
-        opts.preview_title = opts.preview_title or ""
-        opts.prompt_title = opts.prompt_title or ""
-        opts.results_title = opts.results_title or ""
 
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = issues,
-              entry_maker = entry_maker.gen_from_issue(max_number),
-            },
-            sorter = conf.generic_sorter(opts),
-            previewer = previewers.issue.new(opts),
-            attach_mappings = function(_, map)
-              action_set.select:replace(replace)
-              map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
-              map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+  utils.info "Fetching issues (this may take a while) ..."
+  gh.api.graphql {
+    query = queries.issues,
+    F = {
+      owner = owner,
+      name = name,
+      filter_by = opts,
+      order_by = cfg.issues.order_by,
+    },
+    paginate = true,
+    jq = ".",
+    opts = {
+      cb = function(output, stderr)
+        if stderr and not utils.is_blank(stderr) then
+          utils.error(stderr)
+        elseif output then
+          local resp = utils.aggregate_pages(output, "data.repository.issues.nodes")
+          local issues = resp.data.repository.issues.nodes
+          if #issues == 0 then
+            utils.error(string.format("There are no matching issues in %s.", repo))
+            return
+          end
+          local max_number = -1
+          for _, issue in ipairs(issues) do
+            if #tostring(issue.number) > max_number then
+              max_number = #tostring(issue.number)
+            end
+          end
+          opts.preview_title = opts.preview_title or ""
+          opts.prompt_title = opts.prompt_title or ""
+          opts.results_title = opts.results_title or ""
+
+          pickers
+            .new(opts, {
+              finder = finders.new_table {
+                results = issues,
+                entry_maker = entry_maker.gen_from_issue(max_number),
+              },
+              sorter = conf.generic_sorter(opts),
+              previewer = previewers.issue.new(opts),
+              attach_mappings = function(_, map)
+                action_set.select:replace(replace)
+                map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
+                map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
+                map("i", cfg.picker_config.mappings.copy_sha.lhs, copy_sha())
+                return true
+              end,
+            })
+            :find()
+        end
+      end,
+    },
   }
 end
 
@@ -235,34 +242,38 @@ function M.gists(opts)
   else
     privacy = "ALL"
   end
-  local query = graphql("gists_query", privacy)
-  gh.run {
-    args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local resp = utils.aggregate_pages(output, "data.viewer.gists.nodes")
-        local gists = resp.data.viewer.gists.nodes
-        opts.preview_title = opts.preview_title or ""
-        opts.prompt_title = opts.prompt_title or ""
-        opts.results_title = opts.results_title or ""
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = gists,
-              entry_maker = entry_maker.gen_from_gist(),
-            },
-            previewer = previewers.gist.new(opts),
-            sorter = conf.generic_sorter(opts),
-            attach_mappings = function(_, map)
-              map("i", "<CR>", open_gist)
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+  gh.api.graphql {
+    query = queries.gists,
+    F = { privacy = privacy },
+    paginate = true,
+    jq = ".",
+    opts = {
+      cb = function(output, stderr)
+        if stderr and not utils.is_blank(stderr) then
+          utils.error(stderr)
+        elseif output then
+          local resp = utils.aggregate_pages(output, "data.viewer.gists.nodes")
+          local gists = resp.data.viewer.gists.nodes
+          opts.preview_title = opts.preview_title or ""
+          opts.prompt_title = opts.prompt_title or ""
+          opts.results_title = opts.results_title or ""
+          pickers
+            .new(opts, {
+              finder = finders.new_table {
+                results = gists,
+                entry_maker = entry_maker.gen_from_gist(),
+              },
+              previewer = previewers.gist.new(opts),
+              sorter = conf.generic_sorter(opts),
+              attach_mappings = function(_, map)
+                map("i", "<CR>", open_gist)
+                return true
+              end,
+            })
+            :find()
+        end
+      end,
+    },
   }
 end
 
@@ -286,228 +297,260 @@ local function merge_pull_request()
   end
 end
 
+---@param opts { repo: string, states: string[], cb: function }
 function M.pull_requests(opts)
   opts = opts or {}
   if not opts.states then
-    opts.states = "OPEN"
+    opts.states = { "OPEN" }
   end
-  local filter = get_filter(opts, "pull_request")
-  if utils.is_blank(opts.repo) then
-    opts.repo = utils.get_remote_name()
+
+  local repo = utils.pop_key(opts, "repo")
+  if utils.is_blank(repo) then
+    repo = utils.get_remote_name()
   end
-  if not opts.repo then
+
+  if not repo then
     utils.error "Cannot find repo"
     return
   end
 
   local replace = opts.cb and create_replace(opts.cb) or open_buffer
+  utils.pop_key(opts, "cb")
 
-  local owner, name = utils.split_repo(opts.repo)
+  local owner, name = utils.split_repo(repo)
+
   local cfg = octo_config.values
-  local order_by = cfg.pull_requests.order_by
-  local query =
-    graphql("pull_requests_query", owner, name, filter, order_by.field, order_by.direction, { escape = false })
+
   utils.info "Fetching pull requests (this may take a while) ..."
-  gh.run {
-    args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local resp = utils.aggregate_pages(output, "data.repository.pullRequests.nodes")
-        local pull_requests = resp.data.repository.pullRequests.nodes
-        if #pull_requests == 0 then
-          utils.error(string.format("There are no matching pull requests in %s.", opts.repo))
-          return
-        end
-        local max_number = -1
-        for _, pull in ipairs(pull_requests) do
-          if #tostring(pull.number) > max_number then
-            max_number = #tostring(pull.number)
+  gh.api.graphql {
+    query = queries.pull_requests,
+    F = {
+      owner = owner,
+      name = name,
+      base_ref_name = opts.baseRefName,
+      head_ref_name = opts.headRefName,
+      labels = opts.labels,
+      states = opts.states,
+      order_by = cfg.pull_requests.order_by,
+    },
+    jq = ".",
+    paginate = true,
+    opts = {
+      cb = function(output, stderr)
+        if stderr and not utils.is_blank(stderr) then
+          utils.error(stderr)
+        elseif output then
+          local resp = utils.aggregate_pages(output, "data.repository.pullRequests.nodes")
+          local pull_requests = resp.data.repository.pullRequests.nodes
+          if #pull_requests == 0 then
+            utils.error(string.format("There are no matching pull requests in %s.", opts.repo))
+            return
           end
+          local max_number = -1
+          for _, pull in ipairs(pull_requests) do
+            if #tostring(pull.number) > max_number then
+              max_number = #tostring(pull.number)
+            end
+          end
+          opts.preview_title = opts.preview_title or ""
+          opts.prompt_title = opts.prompt_title or ""
+          opts.results_title = opts.results_title or ""
+          pickers
+            .new(opts, {
+              finder = finders.new_table {
+                results = pull_requests,
+                entry_maker = entry_maker.gen_from_issue(max_number),
+              },
+              sorter = conf.generic_sorter(opts),
+              previewer = previewers.issue.new(opts),
+              attach_mappings = function(_, map)
+                action_set.select:replace(replace)
+                map("i", cfg.picker_config.mappings.checkout_pr.lhs, checkout_pull_request())
+                map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
+                map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
+                map("i", cfg.picker_config.mappings.copy_sha.lhs, function(prompt_bufnr)
+                  local entry = action_state.get_selected_entry(prompt_bufnr)
+                  -- Fetch PR details to get the head SHA
+                  utils.info "Fetching PR details for SHA..."
+                  local owner, repo = entry.obj.repository.nameWithOwner:match "([^/]+)/(.+)"
+                  gh.api.get {
+                    "/repos/{owner}/{repo}/pulls/{pull_number}",
+                    format = { owner = owner, repo = repo, pull_number = entry.obj.number },
+                    opts = {
+                      cb = gh.create_callback {
+                        success = function(output)
+                          local pr_data = vim.json.decode(output)
+                          utils.copy_sha(pr_data.head.sha)
+                        end,
+                      },
+                    },
+                  }
+                end)
+                map("i", cfg.picker_config.mappings.merge_pr.lhs, merge_pull_request())
+                return true
+              end,
+            })
+            :find()
         end
-        opts.preview_title = opts.preview_title or ""
-        opts.prompt_title = opts.prompt_title or ""
-        opts.results_title = opts.results_title or ""
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = pull_requests,
-              entry_maker = entry_maker.gen_from_issue(max_number),
-            },
-            sorter = conf.generic_sorter(opts),
-            previewer = previewers.issue.new(opts),
-            attach_mappings = function(_, map)
-              action_set.select:replace(replace)
-              map("i", cfg.picker_config.mappings.checkout_pr.lhs, checkout_pull_request())
-              map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
-              map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
-              map("i", cfg.picker_config.mappings.merge_pr.lhs, merge_pull_request())
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+      end,
+    },
   }
 end
 
 --
 -- COMMITS
 --
-function M.commits()
-  local buffer = utils.get_current_buffer()
-  if not buffer or not buffer:isPullRequest() then
-    return
-  end
+
+---@param opts {repo: string, number: integer }
+function M.commits(opts)
   -- TODO: graphql
-  local url = string.format("repos/%s/pulls/%d/commits", buffer.repo, buffer.number)
-  gh.run {
-    args = { "api", "--paginate", url },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local results = vim.json.decode(output)
-        pickers
-          .new({}, {
-            prompt_title = false,
-            results_title = false,
-            preview_title = false,
-            finder = finders.new_table {
-              results = results,
-              entry_maker = entry_maker.gen_from_git_commits(),
-            },
-            sorter = conf.generic_sorter {},
-            previewer = previewers.commit.new { repo = buffer.repo },
-            attach_mappings = function()
-              action_set.select:replace(function(prompt_bufnr, type)
-                open_preview_buffer(type)(prompt_bufnr)
-              end)
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+  gh.api.get {
+    "/repos/{repo}/pulls/{number}/commits",
+    format = { repo = opts.repo, number = opts.number },
+    paginate = true,
+    opts = {
+      cb = gh.create_callback {
+        success = function(output)
+          local results = vim.json.decode(output)
+          pickers
+            .new({}, {
+              prompt_title = false,
+              results_title = false,
+              preview_title = false,
+              finder = finders.new_table {
+                results = results,
+                entry_maker = entry_maker.gen_from_git_commits(),
+              },
+              sorter = conf.generic_sorter {},
+              previewer = previewers.commit.new { repo = opts.repo },
+              attach_mappings = function(_, map)
+                action_set.select:replace(function(prompt_bufnr, type)
+                  open_preview_buffer(type)(prompt_bufnr)
+                end)
+                map("i", octo_config.values.picker_config.mappings.copy_sha.lhs, copy_sha())
+                map("i", octo_config.values.picker_config.mappings.copy_url.lhs, copy_url())
+                return true
+              end,
+            })
+            :find()
+        end,
+      },
+    },
   }
 end
 
-function M.review_commits(callback)
-  local current_review = require("octo.reviews").get_current_review()
-  if not current_review then
-    utils.error "No review in progress"
-    return
-  end
+---@param current_review Review
+---@param callback fun(right: Rev, left: Rev): nil
+function M.review_commits(current_review, callback)
   -- TODO: graphql
-  local url =
-    string.format("repos/%s/pulls/%d/commits", current_review.pull_request.repo, current_review.pull_request.number)
-  gh.run {
-    args = { "api", "--paginate", url },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local results = vim.json.decode(output)
+  gh.api.get {
+    "/repos/{repo}/pulls/{number}/commits",
+    format = { repo = current_review.pull_request.repo, number = current_review.pull_request.number },
+    paginate = true,
+    opts = {
+      cb = gh.create_callback {
+        success = function(output)
+          local results = vim.json.decode(output)
 
-        -- add a fake entry to represent the entire pull request
-        table.insert(results, {
-          sha = current_review.pull_request.right.commit,
-          commit = {
-            message = "[[ENTIRE PULL REQUEST]]",
-            author = {
-              name = "",
-              email = "",
-              date = "",
+          -- add a fake entry to represent the entire pull request
+          table.insert(results, {
+            sha = current_review.pull_request.right.commit,
+            commit = {
+              message = "[[ENTIRE PULL REQUEST]]",
+              author = {
+                name = "",
+                email = "",
+                date = "",
+              },
             },
-          },
-          parents = {
-            {
-              sha = current_review.pull_request.left.commit,
+            parents = {
+              {
+                sha = current_review.pull_request.left.commit,
+              },
             },
-          },
-        })
-
-        pickers
-          .new({}, {
-            prompt_title = false,
-            results_title = false,
-            preview_title = false,
-            finder = finders.new_table {
-              results = results,
-              entry_maker = entry_maker.gen_from_git_commits(),
-            },
-            sorter = conf.generic_sorter {},
-            previewer = previewers.commit.new { repo = current_review.pull_request.repo },
-            attach_mappings = function()
-              action_set.select:replace(function(prompt_bufnr)
-                local commit = action_state.get_selected_entry(prompt_bufnr)
-                local right = commit.value
-                local left = commit.parent
-                actions.close(prompt_bufnr)
-                callback(right, left)
-              end)
-              return true
-            end,
           })
-          :find()
-      end
-    end,
+
+          pickers
+            .new({}, {
+              prompt_title = false,
+              results_title = false,
+              preview_title = false,
+              finder = finders.new_table {
+                results = results,
+                entry_maker = entry_maker.gen_from_git_commits(),
+              },
+              sorter = conf.generic_sorter {},
+              previewer = previewers.commit.new { repo = current_review.pull_request.repo },
+              attach_mappings = function(_, map)
+                action_set.select:replace(function(prompt_bufnr)
+                  local commit = action_state.get_selected_entry(prompt_bufnr)
+                  local right = commit.value
+                  local left = commit.parent
+                  actions.close(prompt_bufnr)
+                  callback(right, left)
+                end)
+                map("i", octo_config.values.picker_config.mappings.copy_sha.lhs, copy_sha())
+                return true
+              end,
+            })
+            :find()
+        end,
+      },
+    },
   }
 end
 
 --
 -- FILES
 --
-function M.changed_files()
-  local buffer = utils.get_current_buffer()
-  if not buffer or not buffer:isPullRequest() then
-    return
-  end
-  local url = string.format("repos/%s/pulls/%d/files", buffer.repo, buffer.number)
-  gh.run {
-    args = { "api", "--paginate", url },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local results = vim.json.decode(output)
 
-        local max_additions = -1
-        local max_deletions = -1
-        for _, result in ipairs(results) do
-          if result.additions > max_additions then
-            max_additions = result.additions
-          end
-          if result.deletions > max_deletions then
-            max_deletions = result.deletions
-          end
-        end
+---@param opts {repo: string, number: integer}
+function M.changed_files(opts)
+  gh.api.get {
+    "/repos/{repo}/pulls/{number}/files",
+    format = { repo = opts.repo, number = opts.number },
+    paginate = true,
+    opts = {
+      cb = gh.create_callback {
+        success = function(output)
+          local results = vim.json.decode(output)
 
-        pickers
-          .new({}, {
-            prompt_title = false,
-            results_title = false,
-            preview_title = false,
-            finder = finders.new_table {
-              results = results,
-              entry_maker = entry_maker.gen_from_git_changed_files {
-                max_additions = max_additions,
-                max_deletions = max_deletions,
+          local max_additions = -1
+          local max_deletions = -1
+          for _, result in ipairs(results) do
+            if result.additions > max_additions then
+              max_additions = result.additions
+            end
+            if result.deletions > max_deletions then
+              max_deletions = result.deletions
+            end
+          end
+
+          pickers
+            .new({}, {
+              prompt_title = false,
+              results_title = false,
+              preview_title = false,
+              finder = finders.new_table {
+                results = results,
+                entry_maker = entry_maker.gen_from_git_changed_files {
+                  max_additions = max_additions,
+                  max_deletions = max_deletions,
+                },
               },
-            },
-            sorter = conf.generic_sorter {},
-            previewer = previewers.changed_files.new { repo = buffer.repo, number = buffer.number },
-            attach_mappings = function()
-              action_set.select:replace(function(prompt_bufnr, type)
-                open_preview_buffer(type)(prompt_bufnr)
-              end)
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+              sorter = conf.generic_sorter {},
+              previewer = previewers.changed_files.new { repo = opts.repo, number = opts.number },
+              attach_mappings = function()
+                action_set.select:replace(function(prompt_bufnr, type)
+                  open_preview_buffer(type)(prompt_bufnr)
+                end)
+                return true
+              end,
+            })
+            :find()
+        end,
+      },
+    },
   }
 end
 
@@ -515,6 +558,8 @@ end
 -- SEARCH
 ---
 
+---@param prompt string[]
+---@return { single_repo: boolean, prompt: string }
 local function get_search_query(prompt)
   local full_prompt = prompt[1]
   local parts = vim.split(full_prompt, " ")
@@ -532,6 +577,8 @@ local function get_search_query(prompt)
   }
 end
 
+---@param prompt string
+---@return integer
 local function get_search_size(prompt)
   return gh.api.graphql {
     query = queries.search_count,
@@ -543,22 +590,81 @@ local function get_search_size(prompt)
   }
 end
 
+local function create_repo_picker(repos, opts, max)
+  local cfg = octo_config.values
+
+  local finder
+  if type(repos) == "function" then
+    finder = finders.new_dynamic {
+      fn = repos,
+      entry_maker = entry_maker.gen_from_repo(max.nameWithOwner, max.forkCount, max.stargazerCount, false),
+    }
+  else
+    finder = finders.new_table {
+      results = repos,
+      entry_maker = entry_maker.gen_from_repo(max.nameWithOwner, max.forkCount, max.stargazerCount, true),
+    }
+  end
+
+  pickers
+    .new(opts, {
+      finder = finder,
+      sorter = conf.generic_sorter(opts),
+      attach_mappings = function(_, map)
+        action_set.select:replace(function(prompt_bufnr, type)
+          open(type)(prompt_bufnr)
+        end)
+        map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
+        map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
+        return true
+      end,
+    })
+    :find()
+end
+
+local function repo_search(opts)
+  opts.prompt = opts.prompt or ""
+
+  local function repos(prompt)
+    local full_prompt = opts.prompt
+
+    if prompt then
+      full_prompt = full_prompt .. " " .. prompt
+    end
+
+    if utils.is_blank(full_prompt) then
+      return {}
+    end
+
+    local data = gh.api.graphql {
+      query = queries.search,
+      f = { prompt = full_prompt, type = "REPOSITORY" },
+      F = { last = 50 },
+      jq = ".data.search.nodes",
+      opts = { mode = "sync" },
+    }
+
+    return vim.json.decode(data)
+  end
+
+  create_repo_picker(repos, opts, {
+    nameWithOwner = 25,
+    forkCount = 5,
+    stargazerCount = 5,
+  })
+end
+
 function M.search(opts)
   opts = opts or {}
   opts.type = opts.type or "ISSUE"
+  if opts.static == nil then
+    opts.static = octo_config.values.picker_config.search_static
+  end
 
-  local settings = opts.type == "ISSUE"
-      and {
-        previewer = previewers.issue,
-        entry_maker = entry_maker.gen_from_issue,
-        entry_maker_static = function(width)
-          return entry_maker.gen_from_issue(width, true)
-        end,
-      }
-    or {
-      previewer = previewers.discussion,
-      entry_maker = entry_maker.gen_from_discussion,
-    }
+  if opts.type == "REPOSITORY" then
+    repo_search(opts)
+    return
+  end
 
   local cfg = octo_config.values
   if type(opts.prompt) == "string" then
@@ -572,9 +678,22 @@ function M.search(opts)
     width = math.min(#num_results, width)
   end
 
+  local settings = opts.type == "ISSUE"
+      and {
+        previewer = previewers.issue,
+        entry_maker = entry_maker.gen_from_issue,
+        entry_maker_static = function(width)
+          return entry_maker.gen_from_issue(width, not search.single_repo)
+        end,
+      }
+    or {
+      previewer = previewers.discussion,
+      entry_maker = entry_maker.gen_from_discussion,
+    }
+
   local replace = opts.cb and create_replace(opts.cb) or open_buffer
 
-  local requester = function()
+  local function requester()
     return function(prompt)
       if utils.is_blank(opts.prompt) and utils.is_blank(prompt) then
         return {}
@@ -620,6 +739,28 @@ function M.search(opts)
         action_set.select:replace(replace)
         map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
         map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
+        map("i", cfg.picker_config.mappings.copy_sha.lhs, function(prompt_bufnr)
+          local entry = action_state.get_selected_entry(prompt_bufnr)
+          if entry.obj.__typename == "PullRequest" then
+            -- Fetch PR details to get the head SHA
+            utils.info "Fetching PR details for SHA..."
+            local owner, repo = entry.obj.repository.nameWithOwner:match "([^/]+)/(.+)"
+            gh.api.get {
+              "/repos/{owner}/{repo}/pulls/{pull_number}",
+              format = { owner = owner, repo = repo, pull_number = entry.obj.number },
+              opts = {
+                cb = gh.create_callback {
+                  success = function(output)
+                    local pr_data = vim.json.decode(output)
+                    utils.copy_sha(pr_data.head.sha)
+                  end,
+                },
+              },
+            }
+          else
+            utils.info "Copy SHA not available for this item type"
+          end
+        end)
         if opts.search_prs then
           map("i", cfg.picker_config.mappings.checkout_pr.lhs, checkout_pull_request())
           map("i", cfg.picker_config.mappings.merge_pr.lhs, merge_pull_request())
@@ -674,11 +815,31 @@ function M.workflow_runs(workflow_runs, title, on_select_cb)
       },
       sorter = conf.generic_sorter {},
       previewer = previewers.workflow_runs.new {},
-      attach_mappings = function()
+      attach_mappings = function(_, map)
         actions.select_default:replace(function(prompt_bufnr)
           local selection = action_state.get_selected_entry(prompt_bufnr)
           actions.close(prompt_bufnr)
           on_select_cb(selection.value)
+        end)
+        local mappings = require("octo.config").values.mappings.runs
+
+        map("i", mappings.rerun.lhs, function(prompt_bufnr)
+          local selection = action_state.get_selected_entry(prompt_bufnr)
+          local id = selection.value.id
+          require("octo.workflow_runs").rerun { db_id = id }
+        end)
+
+        map("i", mappings.rerun_failed.lhs, function(prompt_bufnr)
+          local selection = action_state.get_selected_entry(prompt_bufnr)
+          local id = selection.value.id
+          require("octo.workflow_runs").rerun { db_id = id, failed = true }
+        end)
+
+        map("i", mappings.cancel.lhs, function(prompt_bufnr)
+          local selection = action_state.get_selected_entry(prompt_bufnr)
+          local id = selection.value.id
+          require("octo.workflow_runs").cancel(id)
+          actions.close(prompt_bufnr)
         end)
         return true
       end,
@@ -689,101 +850,6 @@ end
 ---
 -- PROJECTS
 ---
-function M.select_project_card(cb)
-  local buffer = utils.get_current_buffer()
-  local cards = buffer.node.projectCards
-  if not cards or #cards.nodes == 0 then
-    utils.error "Cant find any project cards"
-    return
-  end
-
-  if #cards.nodes == 1 then
-    cb(cards.nodes[1].id)
-  else
-    local opts = vim.deepcopy(dropdown_opts)
-    pickers
-      .new(opts, {
-        finder = finders.new_table {
-          results = cards.nodes,
-          entry_maker = entry_maker.gen_from_project_card(),
-        },
-        sorter = conf.generic_sorter(opts),
-        attach_mappings = function(_, _)
-          actions.select_default:replace(function(prompt_bufnr)
-            local source_card = action_state.get_selected_entry(prompt_bufnr)
-            actions.close(prompt_bufnr)
-            cb(source_card.card.id)
-          end)
-          return true
-        end,
-      })
-      :find()
-  end
-end
-
-function M.select_target_project_column(cb)
-  local buffer = utils.get_current_buffer()
-  if not buffer then
-    return
-  end
-
-  local query = graphql("projects_query", buffer.owner, buffer.name, vim.g.octo_viewer, buffer.owner)
-  gh.run {
-    args = { "api", "graphql", "--paginate", "-f", string.format("query=%s", query) },
-    cb = function(output)
-      if output then
-        local resp = vim.json.decode(output)
-        local projects = {}
-        local user_projects = resp.data.user and resp.data.user.projects.nodes or {}
-        local repo_projects = resp.data.repository and resp.data.repository.projects.nodes or {}
-        local org_projects = not resp.errors and resp.data.organization.projects.nodes or {}
-        vim.list_extend(projects, repo_projects)
-        vim.list_extend(projects, user_projects)
-        vim.list_extend(projects, org_projects)
-        if #projects == 0 then
-          utils.error(string.format("There are no matching projects for %s.", buffer.repo))
-          return
-        end
-
-        local opts = vim.deepcopy(dropdown_opts)
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = projects,
-              entry_maker = entry_maker.gen_from_project(),
-            },
-            sorter = conf.generic_sorter(opts),
-            attach_mappings = function()
-              action_set.select:replace(function(prompt_bufnr)
-                local selected_project = action_state.get_selected_entry(prompt_bufnr)
-                actions._close(prompt_bufnr, true)
-                local opts2 = vim.deepcopy(dropdown_opts)
-                pickers
-                  .new(opts2, {
-                    finder = finders.new_table {
-                      results = selected_project.project.columns.nodes,
-                      entry_maker = entry_maker.gen_from_project_column(),
-                    },
-                    sorter = conf.generic_sorter(opts2),
-                    attach_mappings = function()
-                      action_set.select:replace(function(prompt_bufnr2)
-                        local selected_column = action_state.get_selected_entry(prompt_bufnr2)
-                        actions.close(prompt_bufnr2)
-                        cb(selected_column.column.id)
-                      end)
-                      return true
-                    end,
-                  })
-                  :find()
-              end)
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
-  }
-end
 
 --
 -- LABELS
@@ -830,7 +896,7 @@ function M.select_label(opts)
 
   opts = vim.tbl_deep_extend("force", dropdown_opts, opts)
 
-  local create_picker = function(output)
+  local function create_picker(output)
     local labels = vim.json.decode(output)
 
     pickers
@@ -857,9 +923,9 @@ function M.select_label(opts)
       :find()
   end
 
-  local query = graphql("labels_query", owner, name)
   gh.api.graphql {
-    query = query,
+    query = queries.labels,
+    F = { owner = owner, name = name },
     jq = ".data.repository.labels.nodes",
     opts = {
       cb = gh.create_callback {
@@ -881,17 +947,18 @@ function M.select_assigned_label(opts)
 
   local query, key
   if buffer:isIssue() then
-    query = graphql("issue_labels_query", buffer.owner, buffer.name, buffer.number)
+    query = queries.issue_labels
     key = "issue"
   elseif buffer:isPullRequest() then
-    query = graphql("pull_request_labels_query", buffer.owner, buffer.name, buffer.number)
+    query = queries.pull_request_labels
     key = "pullRequest"
   elseif buffer:isDiscussion() then
-    query = graphql("discussion_labels_query", buffer.owner, buffer.name, buffer.number)
+    query = queries.discussion_labels
     key = "discussion"
   end
+  local F = { owner = buffer.owner, name = buffer.name, number = buffer.number }
 
-  local create_picker = function(output)
+  local function create_picker(output)
     local labels = vim.json.decode(output)
 
     pickers
@@ -920,6 +987,7 @@ function M.select_assigned_label(opts)
 
   gh.api.graphql {
     query = query,
+    F = F,
     jq = ".data.repository." .. key .. ".labels.nodes",
     opts = {
       cb = gh.create_callback {
@@ -938,12 +1006,14 @@ local function get_user_requester()
     if not prompt or prompt == "" or utils.is_blank(prompt) then
       return {}
     end
-    local query = graphql("users_query", prompt)
-    local output = gh.run {
-      args = { "api", "graphql", "--paginate", "-f", string.format("query=%s", query) },
-      mode = "sync",
+
+    local output = gh.api.graphql {
+      query = queries.users,
+      F = { prompt = prompt },
+      paginate = true,
+      opts = { mode = "sync" },
     }
-    if output then
+    if utils.is_blank(output) then
       return {}
     end
 
@@ -1056,9 +1126,12 @@ function M.select_user(cb)
         actions.select_default:replace(function(prompt_bufnr)
           local selected_user = action_state.get_selected_entry(prompt_bufnr)
           actions._close(prompt_bufnr, true)
-          if not selected_user.teams then
+          if not selected_user or not selected_user.user then
+            return
+          end
+          if not selected_user.user.teams then
             -- user
-            cb(selected_user.value)
+            cb(selected_user.user.id)
           else
             -- organization, pick a team
             pickers
@@ -1067,7 +1140,7 @@ function M.select_user(cb)
                 results_title = false,
                 preview_title = false,
                 finder = finders.new_table {
-                  results = selected_user.teams,
+                  results = selected_user.user.teams,
                   entry_maker = entry_maker.gen_from_team(),
                 },
                 sorter = conf.generic_sorter(opts),
@@ -1100,100 +1173,172 @@ function M.select_assignee(cb)
   end
   local query, key
   if buffer:isIssue() then
-    query = graphql("issue_assignees_query", buffer.owner, buffer.name, buffer.number)
+    query = queries.issue_assignees
     key = "issue"
   elseif buffer:isPullRequest() then
-    query = graphql("pull_request_assignees_query", buffer.owner, buffer.name, buffer.number)
+    query = queries.pull_request_assignees
     key = "pullRequest"
   end
-  gh.run {
-    args = { "api", "graphql", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local resp = vim.json.decode(output)
-        local assignees = resp.data.repository[key].assignees.nodes
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = assignees,
-              entry_maker = entry_maker.gen_from_user(),
-            },
-            sorter = conf.generic_sorter(opts),
-            attach_mappings = function(_, _)
-              actions.select_default:replace(function(prompt_bufnr)
-                local selected_assignee = action_state.get_selected_entry(prompt_bufnr)
-                actions.close(prompt_bufnr)
-                cb(selected_assignee.user.id)
-              end)
-              return true
-            end,
-          })
-          :find()
-      end
-    end,
+  local F = { owner = buffer.owner, name = buffer.name, number = buffer.number }
+
+  gh.api.graphql {
+    query = query,
+    F = F,
+    paginate = true,
+    opts = {
+      cb = function(output, stderr)
+        if stderr and not utils.is_blank(stderr) then
+          utils.error(stderr)
+        elseif output then
+          local resp = vim.json.decode(output)
+          local assignees = resp.data.repository[key].assignees.nodes
+          pickers
+            .new(opts, {
+              finder = finders.new_table {
+                results = assignees,
+                entry_maker = entry_maker.gen_from_user(),
+              },
+              sorter = conf.generic_sorter(opts),
+              attach_mappings = function(_, _)
+                actions.select_default:replace(function(prompt_bufnr)
+                  local selected_assignee = action_state.get_selected_entry(prompt_bufnr)
+                  actions.close(prompt_bufnr)
+                  cb(selected_assignee.user.id)
+                end)
+                return true
+              end,
+            })
+            :find()
+        end
+      end,
+    },
+  }
+end
+
+---@param opts? { repo? : string, cb? : function }
+function M.releases(opts)
+  opts = opts or {}
+  opts.repo = opts.repo or utils.get_remote_name()
+
+  opts.cb = opts.cb or function(selection)
+    utils.get("release", selection.obj.tagName, opts.repo)
+  end
+
+  -- Create custom layout configuration
+
+  local picker_opts = {
+    layout_config = {
+      width = 0.8,
+      height = 0.9,
+      preview_width = 0.65,
+    },
+  }
+
+  gh.release.list {
+    repo = opts.repo,
+    json = "name,tagName,createdAt",
+    opts = {
+      cb = gh.create_callback {
+        success = function(output)
+          local results = vim.json.decode(output)
+
+          if #results == 0 then
+            local msg = "No releases found"
+            if opts.repo then
+              msg = msg .. " for " .. opts.repo
+            else
+              msg = msg .. " in the current repository"
+            end
+            utils.error(msg)
+            return
+          end
+
+          pickers
+            .new(picker_opts, {
+              finder = finders.new_table {
+                results = results,
+                entry_maker = entry_maker.gen_from_release(opts),
+              },
+              sorter = conf.generic_sorter(opts),
+              previewer = previewers.release.new(opts),
+              attach_mappings = function(prompt_bufnr, map)
+                map("i", "<C-y>", function()
+                  local selection = action_state.get_selected_entry(prompt_bufnr)
+                  gh.release.view {
+                    selection.obj.tagName,
+                    repo = selection.obj.repo,
+                    json = "url",
+                    jq = ".url",
+                    opts = {
+                      cb = gh.create_callback { success = utils.copy_url },
+                    },
+                  }
+                  return true
+                end)
+                map("i", "<CR>", function()
+                  local selection = action_state.get_selected_entry(prompt_bufnr)
+                  local repo = opts.repo
+                  actions.close(prompt_bufnr)
+
+                  opts.cb(selection)
+
+                  return true
+                end)
+                return true
+              end,
+            })
+            :find()
+        end,
+      },
+    },
   }
 end
 
 --
 -- REPOS
 --
+
 function M.repos(opts)
   opts = opts or {}
+
+  opts.preview_title = opts.preview_title or ""
+  opts.prompt_title = opts.prompt_title or ""
+  opts.results_title = opts.results_title or ""
+
   local cfg = octo_config.values
-  if not opts.login then
-    if vim.g.octo_viewer then
-      opts.login = vim.g.octo_viewer
-    else
-      local remote_hostname = require("octo.utils").get_remote_host()
-      opts.login = require("octo.gh").get_user_name(remote_hostname)
-    end
-  end
-  local query = graphql("repos_query", opts.login)
+
   utils.info "Fetching repositories (this may take a while) ..."
-  gh.run {
-    args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not utils.is_blank(stderr) then
-        utils.error(stderr)
-      elseif output then
-        local resp = utils.aggregate_pages(output, "data.repositoryOwner.repositories.nodes")
-        local repos = resp.data.repositoryOwner.repositories.nodes
-        if #repos == 0 then
-          utils.error(string.format("There are no matching repositories for %s.", opts.login))
-          return
-        end
-        local max_nameWithOwner = -1
-        local max_forkCount = -1
-        local max_stargazerCount = -1
-        for _, repo in ipairs(repos) do
-          max_nameWithOwner = math.max(max_nameWithOwner, #repo.nameWithOwner)
-          max_forkCount = math.max(max_forkCount, #tostring(repo.forkCount))
-          max_stargazerCount = math.max(max_stargazerCount, #tostring(repo.stargazerCount))
-        end
-        opts.preview_title = opts.preview_title or ""
-        opts.prompt_title = opts.prompt_title or ""
-        opts.results_title = opts.results_title or ""
-        pickers
-          .new(opts, {
-            finder = finders.new_table {
-              results = repos,
-              entry_maker = entry_maker.gen_from_repo(max_nameWithOwner, max_forkCount, max_stargazerCount),
-            },
-            sorter = conf.generic_sorter(opts),
-            attach_mappings = function(_, map)
-              action_set.select:replace(function(prompt_bufnr, type)
-                open(type)(prompt_bufnr)
-              end)
-              map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
-              map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
-              return true
-            end,
+  gh.api.graphql {
+    query = queries.repos,
+    f = { login = opts.login },
+    paginate = true,
+    jq = ".data.repositoryOwner.repositories.nodes",
+    opts = {
+      cb = gh.create_callback {
+        success = function(output)
+          local repos = utils.get_flatten_pages(output)
+          if #repos == 0 then
+            utils.error(string.format("There are no matching repositories for %s.", opts.login))
+            return
+          end
+
+          local max_nameWithOwner = -1
+          local max_forkCount = -1
+          local max_stargazerCount = -1
+          for _, repo in ipairs(repos) do
+            max_nameWithOwner = math.max(max_nameWithOwner, #repo.nameWithOwner)
+            max_forkCount = math.max(max_forkCount, #tostring(repo.forkCount))
+            max_stargazerCount = math.max(max_stargazerCount, #tostring(repo.stargazerCount))
+          end
+
+          create_repo_picker(repos, opts, {
+            nameWithOwner = max_nameWithOwner,
+            forkCount = max_forkCount,
+            stargazerCount = max_stargazerCount,
           })
-          :find()
-      end
-    end,
+        end,
+      },
+    },
   }
 end
 
@@ -1235,21 +1380,33 @@ end
 --
 -- NOTIFICATIONS
 --
+
 local function mark_notification_read()
   return function(prompt_bufnr)
+    ---@type Picker
     local current_picker = action_state.get_current_picker(prompt_bufnr)
     current_picker:delete_selection(function(selection)
-      local url = string.format("/notifications/threads/%s", selection.thread_id)
-      gh.run {
-        args = { "api", "--method", "PATCH", url },
-        headers = { "Accept: application/vnd.github.v3.diff" },
-        cb = function(_, stderr)
-          if stderr and not utils.is_blank(stderr) then
-            utils.error(stderr)
-            return
-          end
-        end,
-      }
+      notifications.request_read_notification(selection.thread_id)
+    end)
+  end
+end
+
+local function mark_notification_done()
+  return function(prompt_bufnr)
+    ---@type Picker
+    local current_picker = action_state.get_current_picker(prompt_bufnr)
+    current_picker:delete_selection(function(selection)
+      notifications.delete_notification(selection.thread_id)
+    end)
+  end
+end
+
+local function unsubscribe_notification()
+  return function(prompt_bufnr)
+    ---@type Picker
+    local current_picker = action_state.get_current_picker(prompt_bufnr)
+    current_picker:delete_selection(function(selection)
+      notifications.unsubscribe_notification(selection.thread_id)
     end)
   end
 end
@@ -1257,6 +1414,7 @@ end
 ---@class NotificationOpts
 ---@field repo string
 ---@field all boolean Whether to show all of the notifications including read ones
+---@field since string ISO 8601 timestamp
 ---@field preview_title string
 ---@field prompt_title string
 ---@field results_title string
@@ -1278,12 +1436,38 @@ function M.notifications(opts)
   opts.preview_title = ""
   opts.results_title = ""
 
-  local create_notification_picker = function(output)
+  local function create_notification_picker(output)
     local resp = vim.json.decode(output)
 
     if #resp == 0 then
       utils.info "There are no notifications"
       return
+    end
+    ---@type table<string, any>
+    local cached_notification_infos = {}
+
+    local function preview_fn(bufnr, entry)
+      local number = entry.value ---@type string
+      local owner, name = utils.split_repo(entry.repo)
+      local kind = entry.kind
+      local preview = notifications.get_preview_fn(kind)
+      local cached_notification = cached_notification_infos[entry.ordinal]
+      if cached_notification then
+        preview(cached_notification, bufnr)
+      end
+      notifications.fetch_preview(owner, name, number, kind, function(obj)
+        cached_notification_infos[entry.ordinal] = obj
+        if not vim.api.nvim_buf_is_loaded(bufnr) then
+          return
+        end
+        preview(obj, bufnr)
+      end)
+    end
+    opts.preview_fn = preview_fn
+
+    local function copy_notification_url(prompt_bufnr)
+      local entry = action_state.get_selected_entry(prompt_bufnr)
+      notifications.copy_notification_url(entry.obj)
     end
 
     pickers
@@ -1301,8 +1485,33 @@ function M.notifications(opts)
             open(type)(prompt_bufnr)
           end)
           map("i", cfg.picker_config.mappings.open_in_browser.lhs, open_in_browser())
-          map("i", cfg.picker_config.mappings.copy_url.lhs, copy_url())
+          map("i", cfg.picker_config.mappings.copy_url.lhs, copy_notification_url)
+          map("i", cfg.picker_config.mappings.copy_sha.lhs, function(prompt_bufnr)
+            local entry = action_state.get_selected_entry(prompt_bufnr)
+            if entry.obj.subject.type == "PullRequest" then
+              -- Fetch PR details to get the head SHA
+              utils.info "Fetching PR details for SHA..."
+              local owner, repo = entry.obj.repository.full_name:match "([^/]+)/(.+)"
+              local number = entry.obj.subject.url:match "%d+$"
+              gh.api.get {
+                "/repos/{owner}/{repo}/pulls/{pull_number}",
+                format = { owner = owner, repo = repo, pull_number = number },
+                opts = {
+                  cb = gh.create_callback {
+                    success = function(output)
+                      local pr_data = vim.json.decode(output)
+                      utils.copy_sha(pr_data.head.sha)
+                    end,
+                  },
+                },
+              }
+            else
+              utils.info "Copy SHA not available for this notification type"
+            end
+          end)
           map("i", cfg.mappings.notification.read.lhs, mark_notification_read())
+          map("i", cfg.mappings.notification.done.lhs, mark_notification_done())
+          map("i", cfg.mappings.notification.unsubscribe.lhs, unsubscribe_notification())
           return true
         end,
       })
@@ -1314,9 +1523,10 @@ function M.notifications(opts)
     paginate = true,
     F = {
       all = opts.all,
+      since = opts.since,
     },
     opts = {
-      headers = { "Accept: application/vnd.github.v3.diff" },
+      headers = { headers.diff },
       cb = gh.create_callback { success = create_notification_picker },
     },
   }
@@ -1352,6 +1562,7 @@ function M.issue_templates(templates, cb)
     :find()
 end
 
+---@param opts { repo: string, cb: function }
 function M.discussions(opts)
   opts = opts or {}
 
@@ -1363,7 +1574,7 @@ function M.discussions(opts)
 
   local replace = opts.cb and create_replace(opts.cb) or open_buffer
 
-  local create_discussion_picker = function(discussions)
+  local function create_discussion_picker(discussions)
     if #discussions == 0 then
       utils.error(string.format("There are no matching discussions in %s.", opts.repo))
       return
@@ -1428,7 +1639,7 @@ function M.milestones(opts)
   end
 
   local repo = opts.repo or utils.get_remote_name()
-  local owner, name = utils.split_repo(repo)
+  local owner, name = utils.split_repo(repo --[[@as string]])
 
   gh.api.graphql {
     query = queries.open_milestones,
@@ -1472,7 +1683,7 @@ function M.milestones(opts)
               entry_maker = entry_maker.gen_from_milestone(title_width, non_empty_descriptions),
             },
             sorter = conf.generic_sorter(opts),
-            attach_mappings = function(_, map)
+            attach_mappings = function(_, _map)
               actions.select_default:replace(function(prompt_bufnr)
                 select {
                   bufnr = prompt_bufnr,
@@ -1494,30 +1705,136 @@ function M.milestones(opts)
   }
 end
 
+function M.project_columns_v2(cb)
+  local buffer = utils.get_current_buffer()
+  if not buffer then
+    return
+  end
+
+  gh.api.graphql {
+    query = queries.projects_v2,
+    F = {
+      owner = buffer.owner,
+      name = buffer.name,
+      viewer = vim.g.octo_viewer,
+    },
+    opts = {
+      cb = function(output)
+        if not output then
+          return
+        end
+
+        local resp = vim.json.decode(output)
+        local results = parser.projects(resp)
+
+        local opts = {}
+        pickers
+          .new(vim.deepcopy(dropdown_opts), {
+            finder = finders.new_table {
+              results = results,
+              entry_maker = entry_maker.gen_from_project_v2(),
+            },
+            sorter = conf.generic_sorter(opts),
+            attach_mappings = function(_, _map)
+              actions.select_default:replace(function(prompt_bufnr)
+                select {
+                  bufnr = prompt_bufnr,
+                  single_cb = function(selected)
+                    selected = selected[1]
+
+                    vim.ui.select(selected.columns.options, {
+                      prompt = "Select a field value: ",
+                      format_item = function(item)
+                        return item.name
+                      end,
+                    }, function(value)
+                      cb(selected.id, selected.columns.id, value.id)
+                    end)
+                  end,
+                  multiple_cb = nil,
+                  get_item = function(selected)
+                    return selected.project
+                  end,
+                }
+              end)
+              return true
+            end,
+          })
+          :find()
+      end,
+    },
+  }
+end
+
+function M.project_cards_v2(cb)
+  local buffer = utils.get_current_buffer()
+  if not buffer then
+    return
+  end
+
+  local obj = buffer:isIssue() and buffer:issue() or buffer:pullRequest()
+  local cards = obj.projectItems
+  if not cards or #cards.nodes == 0 then
+    utils.error "Can't find any project v2 cards"
+    return
+  end
+
+  if #cards.nodes == 1 then
+    local node = cards.nodes[1]
+    cb(node.project.id, node.id)
+  else
+    utils.error "Multiple project cards are not supported yet"
+  end
+end
+
+---@param edits octo.UserContentEdit[]
+function M.comment_edits(edits)
+  pickers
+    .new({}, {
+      prompt_title = "Comment Edit History",
+      results_title = false,
+      preview_title = "Diff",
+      finder = finders.new_table {
+        results = edits,
+        entry_maker = entry_maker.gen_from_comment_edit(edits),
+      },
+      sorter = conf.generic_sorter {},
+      previewer = previewers.comment_edit.new {},
+      attach_mappings = function()
+        actions.select_default:replace(function(prompt_bufnr)
+          actions.close(prompt_bufnr)
+        end)
+        return true
+      end,
+    })
+    :find()
+end
+
+---@type octo.PickerModule
 M.picker = {
   actions = M.actions,
   assigned_labels = M.select_assigned_label,
   assignees = M.select_assignee,
   changed_files = M.changed_files,
+  comment_edits = M.comment_edits,
   commits = M.commits,
   discussions = M.discussions,
   gists = M.gists,
   issue_templates = M.issue_templates,
   issues = M.issues,
   labels = M.select_label,
+  milestones = M.milestones,
   notifications = M.notifications,
   pending_threads = M.pending_threads,
-  project_cards = M.select_project_card,
-  workflow_runs = M.workflow_runs,
-  project_cards_v2 = M.not_implemented,
-  project_columns = M.select_target_project_column,
-  project_columns_v2 = M.not_implemented,
+  project_cards_v2 = M.project_cards_v2,
+  project_columns_v2 = M.project_columns_v2,
   prs = M.pull_requests,
+  releases = M.releases,
   repos = M.repos,
   review_commits = M.review_commits,
   search = M.search,
   users = M.select_user,
-  milestones = M.milestones,
+  workflow_runs = M.workflow_runs,
 }
 
 return M

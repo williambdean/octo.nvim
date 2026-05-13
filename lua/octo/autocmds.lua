@@ -18,14 +18,27 @@ function M.setup()
     end,
   })
 
-  define({ "BufEnter" }, {
+  if config.values.use_local_fs then
+    define({ "BufEnter" }, {
+      group = "octo_autocmds",
+      pattern = { "*" },
+      callback = function()
+        local current_buffer = vim.api.nvim_buf_get_name(0)
+        if not current_buffer:match "^octo://" then
+          require("octo").update_layout_for_current_file()
+        end
+      end,
+    })
+  end
+
+  define({ "BufDelete", "BufWipeout" }, {
     group = "octo_autocmds",
-    pattern = { "*" },
-    callback = function()
-      local current_buffer = vim.api.nvim_buf_get_name(0)
-      if not current_buffer:match "^octo://" then
-        require("octo").update_layout_for_current_file()
-      end
+    pattern = { "octo://*" },
+    callback = function(ev)
+      require("octo.polling").untrack_buffer(ev.buf)
+      -- Explicitly remove the vim.on_key callback for details fold arrow updates
+      local on_key_ns = vim.api.nvim_create_namespace("octo_details_on_key_" .. ev.buf)
+      vim.on_key(nil, on_key_ns)
     end,
   })
 
@@ -64,6 +77,13 @@ function M.setup()
     pattern = { "*" },
     callback = function()
       require("octo.reviews").close(tonumber(vim.fn.expand "<afile>"))
+    end,
+  })
+  define({ "TabEnter" }, {
+    group = "octo_autocmds",
+    pattern = { "*" },
+    callback = function()
+      require("octo.reviews").on_tab_enter()
     end,
   })
   define({ "TabLeave" }, {

@@ -1,14 +1,19 @@
+---@diagnostic disable
 local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+local notifications = require "octo.notifications"
 local builtin = require "fzf-lua.previewer.builtin"
 local gh = require "octo.gh"
+local headers = require "octo.gh.headers"
 local graphql = require "octo.gh.graphql"
+local queries = require "octo.gh.queries"
 local utils = require "octo.utils"
 local writers = require "octo.ui.writers"
 local config = require "octo.config"
 
 local M = {}
 
--- Inherit from the "buffer_or_file" previewer
+---Inherit from the "buffer_or_file" previewer
+---@class octo.fzf-lua.Previewer : fzf-lua.previewer.BufferOrFile
 M.bufferPreviewer = builtin.buffer_or_file:extend()
 
 function M.bufferPreviewer:new(o, opts, fzf_win)
@@ -42,7 +47,8 @@ function M.bufferPreviewer:update_border(title)
   self.win:update_preview_scrollbar()
 end
 
-M.issue = function(formatted_issues)
+function M.issue(formatted_issues)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -64,32 +70,34 @@ M.issue = function(formatted_issues)
     elseif entry.kind == "pull_request" then
       query = graphql("pull_request_query", owner, name, number, _G.octo_pv2_fragment)
     end
-    gh.run {
-      args = { "api", "graphql", "-f", string.format("query=%s", query) },
-      cb = function(output, stderr)
-        if stderr and not utils.is_blank(stderr) then
-          vim.api.nvim_err_writeln(stderr)
-        elseif output and self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
-          local result = vim.json.decode(output)
-          local obj
-          if entry.kind == "issue" then
-            obj = result.data.repository.issue
-          elseif entry.kind == "pull_request" then
-            obj = result.data.repository.pullRequest
-          end
+    gh.api.graphql {
+      f = { query = query },
+      opts = {
+        cb = gh.create_callback {
+          success = function(output)
+            if self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
+              local result = vim.json.decode(output)
+              local obj
+              if entry.kind == "issue" then
+                obj = result.data.repository.issue
+              elseif entry.kind == "pull_request" then
+                obj = result.data.repository.pullRequest
+              end
 
-          local state = utils.get_displayed_state(entry.kind == "issue", obj.state, obj.stateReason)
+              local state = utils.get_displayed_state(entry.kind == "issue", obj.state, obj.stateReason)
 
-          writers.write_title(tmpbuf, obj.title, 1)
-          writers.write_details(tmpbuf, obj)
-          writers.write_body(tmpbuf, obj)
-          writers.write_state(tmpbuf, state:upper(), number)
-          local reactions_line = vim.api.nvim_buf_line_count(tmpbuf) - 1
-          writers.write_block(tmpbuf, { "", "" }, reactions_line)
-          writers.write_reactions(tmpbuf, obj.reactionGroups, reactions_line)
-          vim.api.nvim_buf_set_option(tmpbuf, "filetype", "octo")
-        end
-      end,
+              writers.write_title(tmpbuf, obj.title, 1)
+              writers.write_details(tmpbuf, obj, false, true) -- include_status = true for preview
+              writers.write_body(tmpbuf, obj)
+              writers.write_state(tmpbuf, state:upper(), number)
+              local reactions_line = vim.api.nvim_buf_line_count(tmpbuf) - 1
+              writers.write_block(tmpbuf, { "", "" }, reactions_line)
+              writers.write_reactions(tmpbuf, obj.reactionGroups, reactions_line)
+              vim.bo[tmpbuf].filetype = "octo"
+            end
+          end,
+        },
+      },
     }
 
     self:set_preview_buf(tmpbuf)
@@ -99,7 +107,8 @@ M.issue = function(formatted_issues)
   return previewer
 end
 
-M.search = function()
+function M.search()
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -117,38 +126,40 @@ M.search = function()
     local name = match()
     local number = tonumber(match())
 
-    local query
+    local query ---@type string
     if kind == "issue" then
       query = graphql("issue_query", owner, name, number, _G.octo_pv2_fragment)
     elseif kind == "pull_request" then
       query = graphql("pull_request_query", owner, name, number, _G.octo_pv2_fragment)
     end
-    gh.run {
-      args = { "api", "graphql", "-f", string.format("query=%s", query) },
-      cb = function(output, stderr)
-        if stderr and not utils.is_blank(stderr) then
-          vim.api.nvim_err_writeln(stderr)
-        elseif output and self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
-          local result = vim.json.decode(output)
-          local obj
-          if kind == "issue" then
-            obj = result.data.repository.issue
-          elseif kind == "pull_request" then
-            obj = result.data.repository.pullRequest
-          end
+    gh.api.graphql {
+      f = { query = query },
+      opts = {
+        cb = gh.create_callback {
+          success = function(output)
+            if self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
+              local result = vim.json.decode(output)
+              local obj
+              if kind == "issue" then
+                obj = result.data.repository.issue
+              elseif kind == "pull_request" then
+                obj = result.data.repository.pullRequest
+              end
 
-          local state = utils.get_displayed_state(kind == "issue", obj.state, obj.stateReason)
+              local state = utils.get_displayed_state(kind == "issue", obj.state, obj.stateReason)
 
-          writers.write_title(tmpbuf, obj.title, 1)
-          writers.write_details(tmpbuf, obj)
-          writers.write_body(tmpbuf, obj)
-          writers.write_state(tmpbuf, state:upper(), number)
-          local reactions_line = vim.api.nvim_buf_line_count(tmpbuf) - 1
-          writers.write_block(tmpbuf, { "", "" }, reactions_line)
-          writers.write_reactions(tmpbuf, obj.reactionGroups, reactions_line)
-          vim.api.nvim_buf_set_option(tmpbuf, "filetype", "octo")
-        end
-      end,
+              writers.write_title(tmpbuf, obj.title, 1)
+              writers.write_details(tmpbuf, obj, false, true) -- include_status = true for preview
+              writers.write_body(tmpbuf, obj)
+              writers.write_state(tmpbuf, state:upper(), number)
+              local reactions_line = vim.api.nvim_buf_line_count(tmpbuf) - 1
+              writers.write_block(tmpbuf, { "", "" }, reactions_line)
+              writers.write_reactions(tmpbuf, obj.reactionGroups, reactions_line)
+              vim.bo[tmpbuf].filetype = "octo"
+            end
+          end,
+        },
+      },
     }
 
     self:set_preview_buf(tmpbuf)
@@ -159,7 +170,8 @@ M.search = function()
   return previewer
 end
 
-M.commit = function(formatted_commits, repo)
+function M.commit(formatted_commits, repo)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -181,15 +193,15 @@ M.commit = function(formatted_commits, repo)
     vim.list_extend(lines, { "" })
 
     vim.api.nvim_buf_set_lines(tmpbuf, 0, -1, false, lines)
-    vim.api.nvim_buf_set_option(tmpbuf, "filetype", "git")
+    vim.bo[tmpbuf].filetype = "git"
     vim.api.nvim_buf_add_highlight(tmpbuf, -1, "OctoDetailsLabel", 0, 0, string.len "Commit:")
     vim.api.nvim_buf_add_highlight(tmpbuf, -1, "OctoDetailsLabel", 1, 0, string.len "Author:")
     vim.api.nvim_buf_add_highlight(tmpbuf, -1, "OctoDetailsLabel", 2, 0, string.len "Date:")
 
     local url = string.format("/repos/%s/commits/%s", repo, entry.value)
-    local cmd = table.concat({ "gh", "api", "--paginate", url, "-H", "'Accept: application/vnd.github.v3.diff'" }, " ")
+    local cmd = table.concat({ "gh", "api", "--paginate", url, "-H", headers.diff }, " ")
     local proc = io.popen(cmd, "r")
-    local output
+    local output ---@type string
     if proc ~= nil then
       output = proc:read "*a"
       proc:close()
@@ -206,7 +218,8 @@ M.commit = function(formatted_commits, repo)
   return previewer
 end
 
-M.changed_files = function(formatted_files)
+function M.changed_files(formatted_files)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -222,7 +235,7 @@ M.changed_files = function(formatted_files)
     local diff = entry.change.patch
     if diff then
       vim.api.nvim_buf_set_lines(tmpbuf, 0, -1, false, vim.split(diff, "\n"))
-      vim.api.nvim_buf_set_option(tmpbuf, "filetype", "git")
+      vim.bo[tmpbuf].filetype = "git"
     end
 
     self:set_preview_buf(tmpbuf)
@@ -232,7 +245,8 @@ M.changed_files = function(formatted_files)
   return previewer
 end
 
-M.review_thread = function(formatted_threads)
+function M.review_thread(formatted_threads)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -262,7 +276,8 @@ M.review_thread = function(formatted_threads)
   return previewer
 end
 
-M.gist = function(formatted_gists)
+function M.gist(formatted_gists)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -293,7 +308,8 @@ M.gist = function(formatted_gists)
   return previewer
 end
 
-M.repo = function(formatted_repos)
+function M.repo(formatted_repos)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -312,22 +328,27 @@ M.repo = function(formatted_repos)
     buffer:configure()
     local repo_name_owner = vim.split(entry_str, " ")[1]
     local owner, name = utils.split_repo(repo_name_owner)
-    local query = graphql("repository_query", owner, name)
-    gh.run {
-      args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-      cb = function(output, _)
-        -- when the entry changes `preview_bufnr` will also change (due to `set_preview_buf`)
-        -- and `tmpbuf` within this context is already cleared and invalidated
-        if self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
-          local resp = vim.json.decode(output)
-          buffer.node = resp.data.repository
-          buffer:render_repo()
-        end
-      end,
-    }
 
+    local function cb(output, _)
+      -- when the entry changes `preview_bufnr` will also change (due to `set_preview_buf`)
+      -- and `tmpbuf` within this context is already cleared and invalidated
+      if self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
+        local resp = vim.json.decode(output)
+        buffer.node = resp.data.repository
+        buffer.kind = "repo"
+        buffer:render_repo()
+      end
+    end
+    gh.api.graphql {
+      query = queries.repository,
+      f = { owner = owner, name = name },
+      paginate = true,
+      jq = ".",
+      opts = { cb = cb },
+    }
     self:set_preview_buf(tmpbuf)
 
+    ---@type string, string
     local stargazer, fork
     if config.values.picker_config.use_emojis then
       stargazer = string.format("💫: %s", entry.repo.stargazerCount)
@@ -342,7 +363,8 @@ M.repo = function(formatted_repos)
   return previewer
 end
 
-M.issue_template = function(formatted_templates)
+function M.issue_template(formatted_templates)
+  ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
   function previewer:new(o, opts, fzf_win)
@@ -358,9 +380,48 @@ M.issue_template = function(formatted_templates)
 
     if template then
       vim.api.nvim_buf_set_lines(tmpbuf, 0, -1, false, vim.split(template, "\n"))
-      vim.api.nvim_buf_set_option(tmpbuf, "filetype", "markdown")
+      vim.bo[tmpbuf].filetype = "markdown"
     end
 
+    self:set_preview_buf(tmpbuf)
+    self:update_border(entry.value)
+    self.win:update_preview_scrollbar()
+  end
+
+  return previewer
+end
+
+---@param formatted_notifications table<string, octo.NotificationEntry>
+---@param cached_notification_infos table<string, any>
+---@return fzf-lua.previewer.BufferOrFile
+function M.notifications(formatted_notifications, cached_notification_infos)
+  local previewer = M.bufferPreviewer:extend() ---@type fzf-lua.previewer.BufferOrFile
+
+  function previewer:new(o, opts, fzf_win)
+    M.bufferPreviewer.super.new(self, o, opts, fzf_win)
+    setmetatable(self, previewer)
+    return self
+  end
+
+  function previewer:populate_preview_buf(entry_str)
+    local tmpbuf = self:get_tmp_buffer() ---@type integer
+    local entry = formatted_notifications[entry_str]
+    local number = entry.value ---@type string
+    local owner, name = utils.split_repo(entry.repo)
+    local kind = entry.kind
+    local preview = notifications.get_preview_fn(kind)
+    local cached_notification = cached_notification_infos[entry.ordinal]
+
+    if cached_notification then
+      preview(cached_notification, tmpbuf)
+    end
+
+    notifications.fetch_preview(owner, name, number, kind, function(obj)
+      cached_notification_infos[entry.ordinal] = obj
+      if self.preview_bufnr == tmpbuf and vim.api.nvim_buf_is_valid(tmpbuf) then
+        preview(obj, tmpbuf)
+      end
+    end)
     self:set_preview_buf(tmpbuf)
     self:update_border(entry.value)
     self.win:update_preview_scrollbar()

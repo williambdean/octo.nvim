@@ -1,3 +1,4 @@
+---@diagnostic disable
 local utils = require "octo.utils"
 local fzf = require "fzf-lua"
 
@@ -23,6 +24,59 @@ function M.gen_from_issue(issue_table)
     ordinal = issue_table.number .. " " .. issue_table.title,
     obj = issue_table,
     repo = issue_table.repository.nameWithOwner,
+  }
+end
+
+---@class octo.NotificationFromREST
+---@field subject { type: "Issue" | "PullRequest" | "Discussion" | "Release", url: string, title: string, latest_comment_url?: string }
+---@field repository { full_name: string }
+---@field id string
+---@field unread boolean
+
+---@class octo.NotificationEntry
+---@field value string
+---@field ordinal string
+---@field obj octo.NotificationFromREST
+---@field repo string
+---@field kind "issue" | "pull_request" | "discussion" | "release"
+---@field thread_id string
+---@field url string
+---@field tag_name? string
+
+---@param notification octo.NotificationFromREST
+---@return octo.NotificationEntry?
+function M.gen_from_notification(notification)
+  if not notification or vim.tbl_isempty(notification) then
+    return nil
+  end
+
+  local notification_kind = (function(type)
+    if type == "Issue" then
+      return "issue"
+    elseif type == "PullRequest" then
+      return "pull_request"
+    elseif type == "Discussion" then
+      return "discussion"
+    elseif type == "Release" then
+      return "release"
+    end
+    return "unknown"
+  end)(notification.subject.type)
+
+  if notification_kind == "unknown" then
+    return nil
+  end
+  ---@type string
+  local ref = notification.subject.url:match "/(%d+)$"
+
+  return {
+    value = ref,
+    ordinal = notification.subject.title .. " " .. notification.repository.full_name .. " " .. ref,
+    obj = notification,
+    repo = notification.repository.full_name,
+    kind = notification_kind,
+    thread_id = notification.id,
+    url = notification.subject.url,
   }
 end
 
@@ -65,41 +119,6 @@ function M.gen_from_review_thread(linenr_length, thread)
     value = thread.path .. ":" .. thread.startLine .. ":" .. thread.line,
     ordinal = thread.path .. ":" .. thread.startLine .. ":" .. thread.line,
     thread = thread,
-  }
-end
-
-function M.gen_from_project(project)
-  if not project or vim.tbl_isempty(project) then
-    return nil
-  end
-
-  return {
-    value = project.id,
-    ordinal = project.id .. " " .. project.name,
-    project = project,
-  }
-end
-
-function M.gen_from_project_column(column)
-  if not column or vim.tbl_isempty(column) then
-    return nil
-  end
-  return {
-    value = column.id,
-    ordinal = column.id .. " " .. column.name,
-    column = column,
-  }
-end
-
-function M.gen_from_project_card(card)
-  if not card or vim.tbl_isempty(card) then
-    return nil
-  end
-
-  return {
-    value = card.id,
-    ordinal = card.project.name .. " " .. card.column.name,
-    card = card,
   }
 end
 

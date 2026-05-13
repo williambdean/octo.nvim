@@ -1,5 +1,7 @@
+---@diagnostic disable
 local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
 local gh = require "octo.gh"
+local headers = require "octo.gh.headers"
 local graphql = require "octo.gh.graphql"
 local queries = require "octo.gh.queries"
 local writers = require "octo.ui.writers"
@@ -7,28 +9,11 @@ local utils = require "octo.utils"
 local previewers = require "telescope.previewers"
 local pv_utils = require "telescope.previewers.utils"
 local ts_utils = require "telescope.utils"
+local notifications = require "octo.notifications"
 local defaulter = ts_utils.make_default_callable
 local workflow_runs_previewer = require("octo.workflow_runs").previewer
 
 local vim = vim
-
-local discussion_preview = function(obj, bufnr)
-  -- clear the buffer
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {})
-
-  local state = obj.closed and "CLOSED" or "OPEN"
-  writers.write_title(bufnr, tostring(obj.title), 1)
-  writers.write_state(bufnr, state, obj.number)
-  writers.write_discussion_details(bufnr, obj)
-  writers.write_body(bufnr, obj, 13)
-
-  if obj.answer ~= vim.NIL then
-    local line = vim.api.nvim_buf_line_count(bufnr) + 1
-    writers.write_discussion_answer(bufnr, obj, line)
-  end
-
-  vim.api.nvim_buf_set_option(bufnr, "filetype", "octo")
-end
 
 local discussion = defaulter(function(opts)
   return previewers.new_buffer_previewer {
@@ -56,14 +41,14 @@ local discussion = defaulter(function(opts)
         jq = ".data.repository.discussion",
         opts = {
           cb = gh.create_callback {
-            failure = vim.api.nvim_err_writeln,
+            failure = utils.print_err,
             success = function(output)
               if not vim.api.nvim_buf_is_valid(bufnr) then
                 return
               end
 
               local obj = vim.json.decode(output)
-              discussion_preview(obj, bufnr)
+              writers.discussion_preview(obj, bufnr)
             end,
           },
         },
@@ -71,18 +56,6 @@ local discussion = defaulter(function(opts)
     end,
   }
 end)
-
-local issue_preview = function(obj, bufnr)
-  local state = utils.get_displayed_state(obj.__typename == "Issue", obj.state, obj.stateReason)
-  writers.write_title(bufnr, obj.title, 1)
-  writers.write_details(bufnr, obj)
-  writers.write_body(bufnr, obj)
-  writers.write_state(bufnr, state:upper(), obj.number)
-  local reactions_line = vim.api.nvim_buf_line_count(bufnr) - 1
-  writers.write_block(bufnr, { "", "" }, reactions_line)
-  writers.write_reactions(bufnr, obj.reactionGroups, reactions_line)
-  vim.api.nvim_buf_set_option(bufnr, "filetype", "octo")
-end
 
 local issue = defaulter(function(opts)
   return previewers.new_buffer_previewer {
@@ -111,7 +84,7 @@ local issue = defaulter(function(opts)
           jq = jq,
           opts = {
             cb = gh.create_callback {
-              failure = vim.api.nvim_err_writeln,
+              failure = utils.print_err,
               success = function(output)
                 local obj = vim.json.decode(output)
 
@@ -119,7 +92,7 @@ local issue = defaulter(function(opts)
                   return
                 end
 
-                issue_preview(obj, bufnr)
+                writers.issue_preview(obj, bufnr)
               end,
             },
           },
@@ -140,46 +113,7 @@ local notification = defaulter(function(opts)
       local bufnr = self.state.bufnr
 
       if self.state.bufname ~= entry.value or vim.api.nvim_buf_line_count(bufnr) == 1 then
-        local number = entry.value
-        local owner, name = utils.split_repo(entry.repo)
-
-        local query, fields, jq, preview
-        if entry.kind == "issue" then
-          query = graphql("issue_query", owner, name, number, _G.octo_pv2_fragment)
-          fields = {}
-          jq = ".data.repository.issue"
-          preview = issue_preview
-        elseif entry.kind == "pull_request" then
-          query = graphql("pull_request_query", owner, name, number, _G.octo_pv2_fragment)
-          fields = {}
-          jq = ".data.repository.pullRequest"
-          preview = issue_preview
-        elseif entry.kind == "discussion" then
-          query = queries.discussion
-          fields = { owner = owner, name = name, number = number }
-          jq = ".data.repository.discussion"
-          preview = discussion_preview
-        end
-
-        gh.api.graphql {
-          query = query,
-          fields = fields,
-          jq = jq,
-          opts = {
-            cb = gh.create_callback {
-              failure = vim.api.nvim_err_writeln,
-              success = function(output)
-                if not vim.api.nvim_buf_is_loaded(bufnr) then
-                  return
-                end
-
-                local obj = vim.json.decode(output)
-
-                preview(obj, bufnr)
-              end,
-            },
-          },
-        }
+        opts.preview_fn(bufnr, entry)
       end
     end,
   }
@@ -227,13 +161,13 @@ local commit = defaulter(function(opts)
         vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
 
         local url = string.format("/repos/%s/commits/%s", opts.repo, entry.value)
-        local cmd = { "gh", "api", "--paginate", url, "-H", "Accept: application/vnd.github.v3.diff" }
+        local cmd = { "gh", "api", "--paginate", url, "-H", headers.diff }
         pv_utils.job_maker(cmd, self.state.bufnr, {
           value = entry.value,
           bufname = self.state.bufname,
           mode = "append",
           callback = function(bufnr, _)
-            vim.api.nvim_buf_set_option(bufnr, "filetype", "diff")
+            vim.bo[bufnr].filetype = "diff"
             vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 0, 0, string.len "Commit:")
             vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 1, 0, string.len "Author:")
             vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 2, 0, string.len "Date:")
@@ -256,7 +190,7 @@ local changed_files = defaulter(function(opts)
         local diff = entry.change.patch
         if diff then
           vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, vim.split(diff, "\n"))
-          vim.api.nvim_buf_set_option(self.state.bufnr, "filetype", "diff")
+          vim.bo[self.state.bufnr].filetype = "diff"
         end
       end
     end,
@@ -297,7 +231,7 @@ local issue_template = defaulter(function(opts)
         local template = entry.template.body
         if template then
           vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, vim.split(template, "\n"))
-          vim.api.nvim_buf_set_option(self.state.bufnr, "filetype", "markdown")
+          vim.bo[self.state.bufnr].filetype = "markdown"
         end
       end
     end,
@@ -307,6 +241,66 @@ end, {})
 local workflow_runs = defaulter(function(opts)
   return previewers.new_buffer_previewer {
     define_preview = workflow_runs_previewer,
+  }
+end, {})
+
+local release = defaulter(function(opts)
+  return previewers.new_buffer_previewer {
+    title = opts.preview_title,
+    get_buffer_by_name = function(_, entry)
+      return entry.value
+    end,
+    define_preview = function(self, entry)
+      if self.state.bufname ~= entry.value or vim.api.nvim_buf_line_count(self.state.bufnr) == 1 then
+        local data = entry.obj
+        if data then
+          gh.release.view {
+            data.tagName,
+            repo = data.repo,
+            json = "body",
+            jq = ".body",
+            opts = {
+              cb = gh.create_callback {
+                success = function(body)
+                  vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, vim.split(body, "\n"))
+                  --- wrap lines
+                  vim.api.nvim_set_option_value("filetype", "markdown", {
+                    scope = "local",
+                    buf = self.state.bufnr,
+                  })
+                end,
+              },
+            },
+          }
+        end
+      end
+    end,
+  }
+end, {})
+
+local comment_edit = defaulter(function(opts)
+  return previewers.new_buffer_previewer {
+    title = opts.preview_title,
+    get_buffer_by_name = function(_, entry)
+      return entry.value
+    end,
+    define_preview = function(self, entry)
+      if self.state.bufname ~= entry.value or vim.api.nvim_buf_line_count(self.state.bufnr) == 1 then
+        local edit = entry.obj
+        if edit and edit.diff and edit.diff ~= vim.NIL and edit.diff ~= "" then
+          vim.api.nvim_buf_set_lines(
+            self.state.bufnr,
+            0,
+            -1,
+            false,
+            vim.split(edit.diff:gsub("\r\n", "\n"):gsub("\r", "\n"), "\n")
+          )
+          vim.api.nvim_set_option_value("filetype", "diff", { scope = "local", buf = self.state.bufnr })
+        else
+          vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, { "(no diff available)" })
+        end
+      end
+    end,
   }
 end, {})
 
@@ -320,4 +314,6 @@ return {
   review_thread = review_thread,
   issue_template = issue_template,
   notification = notification,
+  release = release,
+  comment_edit = comment_edit,
 }

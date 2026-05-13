@@ -24,6 +24,7 @@ local gh = require "octo.gh"
 ---@field workflowDatabaseId string
 ---@field workflowName string
 ---@field jobs WorkflowJob[]
+---@field repo? string
 
 ---@class WorkflowJob
 ---@field completedAt string
@@ -56,6 +57,8 @@ local gh = require "octo.gh"
 ---@field wf_cache table<string,WorkflowRun>
 ---@field refresh function
 ---@field refetch function
+---@field cancel function
+---@field rerun function
 
 ---@class WorkflowNode
 ---@field id string
@@ -70,7 +73,7 @@ local gh = require "octo.gh"
 ---@field icon string
 ---@field status string
 ---@field conclusion string
----@field children table<string, WorkflowNode>
+---@field children WorkflowNode[]
 
 local M = {
   buf = nil,
@@ -78,6 +81,7 @@ local M = {
   filetype = "",
   tree = {},
   current_wf = nil,
+  ---@type table<string, WorkflowRun>
   wf_cache = {},
 }
 
@@ -173,6 +177,7 @@ local function generate_workflow_tree(data)
   return root
 end
 
+---@param logLine string?
 local function extract_after_timestamp(logLine)
   if logLine == nil then
     return ""
@@ -184,7 +189,7 @@ end
 ---Traverses a tree from the given node, giving a callback for every item
 ---@param tree WorkflowNode | nil
 ---@param cb function
-M.traverse = function(tree, cb)
+function M.traverse(tree, cb)
   if not tree then
     tree = M.tree
   end
@@ -199,8 +204,9 @@ M.traverse = function(tree, cb)
   end
 end
 
+---@param lines string[]
 local function collapse_groups(lines)
-  local collapsed = {}
+  local collapsed = {} ---@type string[]
   local current_group = nil
 
   for _, line in ipairs(lines) do
@@ -227,6 +233,8 @@ local function collapse_groups(lines)
   return collapsed
 end
 
+---@param value string
+---@param indent number
 local function create_log_child(value, indent)
   return {
     display = extract_after_timestamp(value)
@@ -272,7 +280,7 @@ local function write_zipped_file(stdout)
   return zip_location,
     function()
       local unlink_success, unlink_error = pcall(function()
-        vim.loop.fs_unlink(zip_location)
+        vim.uv.fs_unlink(zip_location)
       end)
 
       if not unlink_success then
@@ -281,14 +289,15 @@ local function write_zipped_file(stdout)
     end
 end
 
-local function get_logs(id)
+local function get_logs(id, repo)
   utils.info "Fetching workflow logs (this may take a while) ..."
-  local reponame = utils.get_remote_name()
+  local reponame = repo or utils.get_remote_name()
   local cmd = {
     "gh",
     "api",
     string.format("repos/%s/actions/runs/%s/logs", reponame, id, 0),
   }
+
   local out = vim.system(cmd):wait()
 
   if out.code ~= 0 then
@@ -309,7 +318,6 @@ local function get_logs(id)
     local sanitized_job_id = node.job_id:gsub("/", ""):gsub(":", ""):gsub("%.+$", "*/")
     local file_name = string.format("%s_%s.txt", node.number, sanitized_name)
     local path = vim.fs.joinpath(sanitized_job_id, file_name)
-    print(path)
     local res = vim
       .system({
         "unzip",
@@ -323,7 +331,7 @@ local function get_logs(id)
       utils.error("Failed to extract logs for " .. node.id)
     end
 
-    local lines = vim.tbl_filter(function(i)
+    local lines = vim.tbl_filter(function(i) ---@param i string
       return i ~= nil and i ~= ""
     end, vim.split(res.stdout, "\n"))
 
@@ -350,11 +358,23 @@ local function get_logs(id)
   end
 end
 
+---@type table<string, fun(api: Handler): nil>
 local keymaps = {
-  ---@param api Handler
   [mappings.refresh.lhs] = function(api)
-    utils.info "refreshing..."
+    utils.info "Refreshing..."
     api.refetch()
+  end,
+  [mappings.rerun.lhs] = function(api)
+    utils.info "Rerunning..."
+    api.rerun()
+  end,
+  [mappings.rerun_failed.lhs] = function(api)
+    utils.info "Rerunning failed jobs..."
+    api.rerun { failed = true }
+  end,
+  [mappings.cancel.lhs] = function(api)
+    utils.info "Cancelling..."
+    api.cancel()
   end,
   [mappings.open_in_browser.lhs] = function(api)
     local id = api.current_wf.databaseId
@@ -366,6 +386,8 @@ local keymaps = {
   end,
 }
 
+---@param tree WorkflowNode
+---@param target_id string
 local function find_parent(tree, target_id)
   if not tree or not tree.children then
     return nil
@@ -384,8 +406,8 @@ local function find_parent(tree, target_id)
   return nil
 end
 
+---@type table<string, fun(node: WorkflowNode): nil>
 local tree_keymaps = {
-  ---@param node WorkflowNode
   [mappings.expand_step.lhs] = function(node)
     if node.type == "step_log" and not next(node.children) then
       local parent = find_parent(M.tree, node.id)
@@ -404,7 +426,7 @@ local tree_keymaps = {
           return
         end
         if not next(node.children) then
-          get_logs(M.current_wf.databaseId)
+          get_logs(M.current_wf.databaseId, M.current_wf.repo)
         end
       end
     else
@@ -508,9 +530,7 @@ local function get_workflow_header()
   return lines
 end
 
-local function update_job_details(id)
-  ---@type WorkflowRun
-  local job_details = {}
+local function update_job_details(id, repo)
   if M.wf_cache[id] ~= nil then
     M.refresh()
     return
@@ -518,14 +538,17 @@ local function update_job_details(id)
 
   gh.run.view {
     id,
+    repo = repo,
     json = fields,
     opts = {
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
-          vim.api.nvim_err_writeln(stderr)
+          utils.print_err(stderr)
           utils.error("Failed to get workflow run for " .. id)
         elseif output then
-          job_details = vim.json.decode(output)
+          ---@type WorkflowRun
+          local job_details = vim.json.decode(output)
+          job_details.repo = repo
           M.wf_cache[id] = job_details
           M.current_wf = job_details
           M.tree = generate_workflow_tree(job_details)
@@ -536,14 +559,17 @@ local function update_job_details(id)
   }
 end
 
-local function populate_preview_buffer(id, buf)
+---@param id string
+---@param repo? string
+---@param buf integer
+local function populate_preview_buffer(id, repo, buf)
   local cached = M.wf_cache[id]
   if cached and vim.api.nvim_buf_is_valid(buf) then
     M.current_wf = cached
     M.tree = generate_workflow_tree(cached)
     M.refresh()
   else
-    update_job_details(id)
+    update_job_details(id, repo)
   end
 end
 
@@ -596,7 +622,7 @@ local function print_lines()
     return
   end
   vim.api.nvim_buf_clear_namespace(M.buf, namespace, 0, -1)
-  vim.api.nvim_buf_set_option(M.buf, "modifiable", true)
+  vim.bo[M.buf].modifiable = true
   local lines = get_workflow_header()
 
   local stringified_tree = tree_to_string(M.tree, {})
@@ -604,7 +630,7 @@ local function print_lines()
     table.insert(lines, value)
   end
 
-  local highlights = {}
+  local highlights = {} ---@type { index: integer, highlight: string }[]
 
   local string_lines = {}
 
@@ -614,11 +640,14 @@ local function print_lines()
   end
 
   vim.api.nvim_buf_set_lines(M.buf, 0, -1, true, string_lines)
-  vim.api.nvim_buf_set_option(M.buf, "modifiable", false)
+  vim.bo[M.buf].modifiable = false
 
   for _, vl in ipairs(highlights) do
     if vl.highlight then
-      vim.api.nvim_buf_add_highlight(M.buf, namespace, vl.highlight, vl.index, 0, -1)
+      vim.api.nvim_buf_set_extmark(M.buf, namespace, vl.index, 0, {
+        end_line = vl.index + 1,
+        hl_group = vl.highlight,
+      })
     end
   end
 
@@ -638,7 +667,7 @@ local function print_lines()
   end
 end
 
-M.refresh = function()
+function M.refresh()
   print_lines()
 end
 
@@ -657,9 +686,20 @@ local function get_workflow_runs_sync(opts)
     opts = { mode = "sync" },
   }
   if stderr and not utils.is_blank(stderr) then
-    vim.api.nvim_err_writeln(stderr)
+    utils.print_err(stderr)
     utils.error "Failed to get workflow runs"
   elseif output then
+    ---@type {
+    ---  conclusion: string,
+    ---  displayTitle: string,
+    ---  event: string,
+    ---  headBranch: string,
+    ---  name: string,
+    ---  number: integer,
+    ---  status: string,
+    ---  updatedAt: string,
+    ---  databaseId: integer,
+    ---}[]
     local json = vim.json.decode(output)
     for _, value in ipairs(json) do
       local status = value.status == "queued" and icons.pending
@@ -671,7 +711,7 @@ local function get_workflow_runs_sync(opts)
         or value.conclusion == "failure" and icons.failed
         or ""
 
-      local display
+      local display ---@type string
       if opts.branch == nil then
         display = string.format("%s (%s)", value.name, value.headBranch)
       else
@@ -695,32 +735,124 @@ local function get_workflow_runs_sync(opts)
   return lines
 end
 
-local function render(selected)
+---@param selected { id: string, repo: string }
+function M.render(selected)
   local new_buf = vim.api.nvim_create_buf(true, true)
   M.buf = new_buf
   vim.api.nvim_set_current_buf(new_buf)
-  populate_preview_buffer(selected.id, new_buf)
+  populate_preview_buffer(selected.id, selected.repo, new_buf)
   vim.api.nvim_buf_set_name(new_buf, "" .. selected.id)
 end
 
-M.previewer = function(self, entry)
+function M.previewer(self, entry)
+  ---@type string
   local id = entry.value.id
   M.buf = self.state.bufnr
-  populate_preview_buffer(id, self.state.bufnr)
+  populate_preview_buffer(id, nil, self.state.bufnr)
 end
 
-M.list = function(opts)
+function M.list(opts)
   utils.info "Fetching workflow runs (this may take a while) ..."
   local wf_runs = get_workflow_runs_sync(opts)
 
-  require("octo.picker").workflow_runs(wf_runs, "Workflow runs", render)
+  require("octo.picker").workflow_runs(wf_runs, "Workflow runs", M.render)
 end
 
-M.refetch = function()
+function M.refetch()
   local id = M.current_wf.databaseId
   M.wf_cache[id] = nil
   M.current_wf = nil
-  populate_preview_buffer(id, M.buf)
+  populate_preview_buffer(id, nil, M.buf)
+end
+
+---@param db_id number | nil
+function M.cancel(db_id)
+  local id = db_id or M.current_wf.databaseId
+  local _, stderr = gh.run.cancel {
+    id,
+    opts = { mode = "sync" },
+  }
+  if stderr and not utils.is_blank(stderr) then
+    utils.print_err(stderr)
+    utils.error "Failed to cancel workflow run"
+  else
+    utils.info "Cancelled"
+  end
+  M.refetch()
+end
+
+---@param opts { db_id: number | nil, failed: boolean | nil }
+function M.rerun(opts)
+  opts = opts or {}
+  local failed_jobs = opts.failed == true
+  local id = opts.db_id or (M.current_wf and M.current_wf.databaseId)
+  local _, stderr = gh.run.rerun {
+    id,
+    failed = failed_jobs,
+    opts = { mode = "sync" },
+  }
+  if stderr and not utils.is_blank(stderr) then
+    utils.print_err(stderr)
+    utils.error "Failed to rerun workflow run"
+  else
+    utils.info "Rerun queued"
+  end
+  M.refetch()
+end
+
+local function find_workflow_path_by_name(workflow_name)
+  local jq = ([[
+    map(select(.name == "{name}")) | .[0].path
+  ]]):gsub("{name}", workflow_name)
+
+  return gh.workflow.list {
+    json = "name,path",
+    jq = jq,
+    opts = { mode = "sync" },
+  }
+end
+
+function M.edit(workflow_name)
+  if workflow_name == "Dependabot Updates" then
+    vim.cmd.edit ".github/dependabot.yml"
+    return
+  end
+
+  local path = find_workflow_path_by_name(workflow_name)
+
+  if string.match(path, "^dynamic") then
+    utils.error "Dynamic workflows are not supported"
+    return
+  end
+
+  vim.cmd.edit(path)
+end
+
+function M.workflow_list(opts)
+  opts = opts or {}
+
+  if not opts.cb then
+    error "Callback is required"
+  end
+
+  local names = gh.workflow.list {
+    json = "name",
+    jq = "map(.name)",
+    opts = { mode = "sync" },
+  }
+  if not names then
+    utils.error "Failed to get workflow names"
+    return
+  end
+
+  vim.ui.select(vim.json.decode(names), {
+    prompt = "Select a workflow: ",
+  }, function(selected)
+    if not selected then
+      return
+    end
+    opts.cb(selected)
+  end)
 end
 
 return M

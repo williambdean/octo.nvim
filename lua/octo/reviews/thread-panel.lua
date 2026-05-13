@@ -30,6 +30,7 @@ function M.show_review_threads(jump_to_buffer)
 
   local pr = file.pull_request
   local review_level = review:get_level()
+  ---@type octo.ReviewThread[]
   local threads = vim.tbl_values(review.threads)
   local line = vim.api.nvim_win_get_cursor(0)[1]
 
@@ -44,14 +45,12 @@ function M.show_review_threads(jump_to_buffer)
     then
       table.insert(threads_at_cursor, thread)
     elseif review_level == "COMMIT" then
-      local commit
-      if split == "LEFT" then
-        commit = review.layout.left.commit
-      else
-        commit = review.layout.right.commit
-      end
       for _, comment in ipairs(thread.comments.nodes) do
-        if commit == comment.originalCommit.oid and thread.originalLine == line then
+        if
+          review.layout.right.commit == comment.originalCommit.oid
+          and utils.is_thread_placed_in_buffer(thread, bufnr)
+          and thread.originalLine == line
+        then
           table.insert(threads_at_cursor, thread)
           break
         end
@@ -93,6 +92,8 @@ function M.show_review_threads(jump_to_buffer)
   end
 end
 
+---@param split OctoSplit
+---@param file FileEntry
 function M.hide_thread_buffer(split, file)
   local alt_buf = file:get_alternative_buf(split)
   local alt_win = file:get_alternative_win(split)
@@ -102,18 +103,27 @@ function M.hide_thread_buffer(split, file)
       -- if we are not showing the corresponding alternative diff buffer, do so
       vim.api.nvim_win_set_buf(alt_win, alt_buf)
 
+      -- Save cursor position before show_diff (which scrolls to sync windows)
+      local current_win = vim.api.nvim_get_current_win()
+      local cursor_pos = vim.api.nvim_win_get_cursor(current_win)
+
       -- show the diff
       file:show_diff()
+
+      -- Restore cursor position (show_diff scrolls which can disrupt cursor)
+      if vim.api.nvim_win_is_valid(current_win) then
+        pcall(vim.api.nvim_win_set_cursor, current_win, cursor_pos)
+      end
     end
   end
 end
 
 ---Create a thread buffer
 ---@param threads ReviewThread[]
----@param repo any
----@param number any
----@param side any
----@param path any
+---@param repo string
+---@param number integer
+---@param side string
+---@param path string
 ---@return OctoBuffer | nil
 function M.create_thread_buffer(threads, repo, number, side, path)
   local current_review = require("octo.reviews").get_current_review()
@@ -146,6 +156,9 @@ function M.create_thread_buffer(threads, repo, number, side, path)
   }
   buffer:render_threads(threads)
   buffer:render_signs()
+  vim.api.nvim_buf_call(bufnr, function()
+    utils.clear_history()
+  end)
   return buffer
 end
 

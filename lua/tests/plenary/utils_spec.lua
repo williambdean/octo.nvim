@@ -1,3 +1,4 @@
+---@diagnostic disable
 local this = require "octo.utils"
 local eq = assert.are.same
 
@@ -167,26 +168,118 @@ end)
 describe("parse_url", function()
   it("issues", function()
     local url = "https://github.com/pwntester/octo.nvim/issues/1"
-    local repo, number, kind = this.parse_url(url)
+    local hostname, repo, number, kind = this.parse_url(url)
 
+    eq(hostname, "github.com")
     eq(repo, "pwntester/octo.nvim")
     eq(number, "1")
     eq(kind, "issue")
   end)
   it("pull", function()
     local url = "https://github.com/pwntester/octo.nvim/pull/1"
-    local repo, number, kind = this.parse_url(url)
+    local hostname, repo, number, kind = this.parse_url(url)
 
+    eq(hostname, "github.com")
     eq(repo, "pwntester/octo.nvim")
     eq(number, "1")
     eq(kind, "pull")
   end)
   it("discussion", function()
     local url = "https://github.com/pwntester/octo.nvim/discussions/1"
-    local repo, number, kind = this.parse_url(url)
+    local hostname, repo, number, kind = this.parse_url(url)
 
+    eq(hostname, "github.com")
     eq(repo, "pwntester/octo.nvim")
     eq(number, "1")
     eq(kind, "discussion")
+  end)
+  it("GHE issues", function()
+    local url = "https://ghe.example.com/owner/repo/issues/42"
+    local hostname, repo, number, kind = this.parse_url(url)
+
+    eq(hostname, "ghe.example.com")
+    eq(repo, "owner/repo")
+    eq(number, "42")
+    eq(kind, "issue")
+  end)
+  it("GHE pull", function()
+    local url = "https://ghe.example.com/owner/repo/pull/123"
+    local hostname, repo, number, kind = this.parse_url(url)
+
+    eq(hostname, "ghe.example.com")
+    eq(repo, "owner/repo")
+    eq(number, "123")
+    eq(kind, "pull")
+  end)
+  it("GHE discussion", function()
+    local url = "https://ghe.example.com/owner/repo/discussions/99"
+    local hostname, repo, number, kind = this.parse_url(url)
+
+    eq(hostname, "ghe.example.com")
+    eq(repo, "owner/repo")
+    eq(number, "99")
+    eq(kind, "discussion")
+  end)
+end)
+
+describe("format_seconds", function()
+  it("formats less than a minute", function()
+    eq(this.format_seconds(45), "45s")
+  end)
+  it("formats minutes and seconds", function()
+    eq(this.format_seconds(125), "2m5s")
+  end)
+  it("formats hours and minutes", function()
+    eq(this.format_seconds(3665), "1h1m")
+  end)
+  it("formats days and hours", function()
+    eq(this.format_seconds(90061), "1d1h")
+  end)
+end)
+
+describe("utils.pop_key", function()
+  it("pops existing key", function()
+    local tbl = { a = 1, b = 2, c = 3 }
+    local value = this.pop_key(tbl, "b")
+
+    eq(value, 2)
+    eq(tbl, { a = 1, c = 3 })
+  end)
+  it("returns nil for non-existing key", function()
+    local tbl = { a = 1, b = 2, c = 3 }
+    local value = this.pop_key(tbl, "d")
+
+    eq(value, nil)
+    eq(tbl, { a = 1, b = 2, c = 3 })
+  end)
+end)
+
+describe("string methods", function()
+  describe("title_case", function()
+    it("capitalizes the first letter of sentence", function()
+      local input = "hello world from octo.nvim"
+      local expected = "Hello World From Octo.nvim"
+      eq(this.title_case(input), expected)
+    end)
+
+    it("handles empty string", function()
+      local input = ""
+      local expected = ""
+      eq(this.title_case(input), expected)
+    end)
+
+    it("handles single word", function()
+      local input = "octo.nvim"
+      local expected = "Octo.nvim"
+      eq(this.title_case(input), expected)
+    end)
+  end)
+
+  describe("remove_underscore", function()
+    it("removes all underscores from the string", function()
+      local input = "hello_world_from_octo_nvim"
+      local expected = "hello world from octo nvim"
+      eq(this.remove_underscore(input), expected)
+    end)
   end)
 end)

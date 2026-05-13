@@ -1,3 +1,4 @@
+---@diagnostic disable
 local config = require "octo.config"
 
 describe("Octo config", function()
@@ -29,6 +30,43 @@ describe("Octo config", function()
       it("should return invalid when picker_config.mappings isn't a table", function()
         config.values.picker_config.mappings = "cfg"
         assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.mappings action isn't a table", function()
+        config.values.picker_config.mappings = { open_in_browser = "cfg" }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.mappings action lhs isn't a string", function()
+        config.values.picker_config.mappings = { open_in_browser = { lhs = 123, desc = "desc" } }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.mappings action desc isn't a string", function()
+        config.values.picker_config.mappings = { open_in_browser = { lhs = "<C-b>", desc = 123 } }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.snacks isn't a table", function()
+        config.values.picker_config.snacks = "cfg"
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.snacks.actions isn't a table", function()
+        config.values.picker_config.snacks.actions = "cfg"
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.snacks.actions contains non-function", function()
+        config.values.picker_config.snacks.actions = { issues = { ["<C-a>"] = "not a function" } }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when picker_config.snacks.actions contains invalid picker type", function()
+        config.values.picker_config.snacks.actions = { invalid_picker = { ["<C-a>"] = function() end } }
+        -- This currently passes validation as we don't restrict keys, but the actions won't be used.
+        -- If strict validation is added later, this test should fail.
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) == 0)
       end)
 
       it("should return invalid when user_icon isn't a string", function()
@@ -116,6 +154,21 @@ describe("Octo config", function()
         assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
       end)
 
+      it("should return invalid when search isn't a table", function()
+        config.values.search = "not a table"
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when search.completion_overrides isn't a table", function()
+        config.values.search.completion_overrides = "not a table"
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
+      it("should return invalid when search.completion_overrides entry isn't a table or function", function()
+        config.values.search.completion_overrides = { repo = "not valid" }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
+      end)
+
       it("should return invalid when ui isn't a table", function()
         config.values.ui = "not a table"
         assert.True(vim.tbl_count(require("octo.config").validate_config()) ~= 0)
@@ -149,6 +202,20 @@ describe("Octo config", function()
 
     describe("for good configs", function()
       it("should return valid for the default config", function()
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) == 0)
+      end)
+
+      it("should return valid when search.completion_overrides has table values", function()
+        config.values.search.completion_overrides = { repo = { "my-org/repo1" } }
+        assert.True(vim.tbl_count(require("octo.config").validate_config()) == 0)
+      end)
+
+      it("should return valid when search.completion_overrides has function values", function()
+        config.values.search.completion_overrides = {
+          label = function()
+            return {}
+          end,
+        }
         assert.True(vim.tbl_count(require("octo.config").validate_config()) == 0)
       end)
     end)

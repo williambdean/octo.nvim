@@ -4,6 +4,9 @@ local gh = require "octo.gh"
 local graphql = require "octo.gh.graphql"
 local queries = require "octo.gh.queries"
 local _, Job = pcall(require, "plenary.job")
+local release = require "octo.release"
+local notify = require "octo.notify"
+local uri = require "octo.uri"
 local vim = vim
 
 local M = {}
@@ -13,15 +16,30 @@ local M = {}
 ---@field name string?
 ---@field repo string?
 
-local repo_id_cache = {}
-local repo_templates_cache = {}
-local repo_info_cache = {}
+local repo_id_cache = {} ---@type table<string, string>
+local repo_templates_cache = {} ---@type table<string, octo.queries.RepositoryTemplates.data.repository>
+local repo_info_cache = {} ---@type table<string, octo.Repository>
 local path_sep = package.config:sub(1, 1)
 
 M.viewed_state_map = {
   DISMISSED = { icon = "󰀨 ", hl = "OctoRed" },
   VIEWED = { icon = "󰗠 ", hl = "OctoGreen" },
   UNVIEWED = { icon = "󰄰 ", hl = "OctoBlue" },
+}
+
+---@type table<DeploymentState, table<string, string>>
+M.deployed_state_map = {
+  ABANDONED = { "Abandoned", "OctoBubbleRed" },
+  ACTIVE = { "Active", "OctoBubbleGreen" },
+  DESTROYED = { "Destroyed", "OctoBubbleGray" },
+  ERROR = { "Error", "OctoBubbleRed" },
+  FAILURE = { "Failure", "OctoBubbleRed" },
+  INACTIVE = { "Inactive", "OctoBubbleGrey" },
+  IN_PROGRESS = { "In Progress", "OctoBubbleYellow" },
+  PENDING = { "Pending", "OctoBubbleYellow" },
+  QUEUED = { "Queued", "OctoBubbleYellow" },
+  SUCCESS = { "Success", "OctoBubbleGreen" },
+  WAITING = { "Waiting", "OctoBubbleYellow" },
 }
 
 M.state_msg_map = {
@@ -38,6 +56,7 @@ M.state_hl_map = {
   DRAFT = "OctoStateDraft",
   COMPLETED = "OctoStateCompleted",
   NOT_PLANNED = "OctoStateNotPlanned",
+  DUPLICATE = "OctoStateNotPlanned",
   OPEN = "OctoStateOpen",
   APPROVED = "OctoStateApproved",
   CHANGES_REQUESTED = "OctoStateChangesRequested",
@@ -76,10 +95,11 @@ M.file_status_map = {
   modified = "M",
   added = "A",
   deleted = "D",
+  removed = "D",
   renamed = "R",
 }
 
--- https://docs.github.com/en/graphql/reference/enums#statusstate
+---@type table<octo.StatusState, table<string, string>>
 M.state_map = {
   ERROR = { symbol = "× ", hl = "OctoStateDismissed" },
   FAILURE = { symbol = "× ", hl = "OctoStateDismissed" },
@@ -111,6 +131,7 @@ M.merge_state_hl_map = {
   UNSTABLE = "OctoStateDismissed",
 }
 
+---@type table<octo.MergeStateStatus, string>
 M.merge_state_message_map = {
   BEHIND = "- OUT-OF-DATE",
   BLOCKED = "× BLOCKED",
@@ -122,12 +143,16 @@ M.merge_state_message_map = {
   UNSTABLE = "! UNSTABLE",
 }
 
+---@alias octo.PullRequestMergeMethod "MERGE"|"SQUASH"|"REBASE"
+
+---@type table<octo.PullRequestMergeMethod, string>
 M.auto_merge_method_map = {
-  MERGE = "commit",
+  MERGE = "merge",
   REBASE = "rebase",
   SQUASH = "squash",
 }
 
+---@param str string
 function M.trim(str)
   if type(vim.fn.trim) == "function" then
     return vim.fn.trim(str)
@@ -138,6 +163,7 @@ function M.trim(str)
   end
 end
 
+---@param states string[]
 function M.calculate_strongest_review_state(states)
   if vim.tbl_contains(states, "APPROVED") then
     return "APPROVED"
@@ -152,10 +178,11 @@ function M.calculate_strongest_review_state(states)
   end
 end
 
+---@type table<octo.ReactionContent, string>
 M.reaction_map = {
   ["THUMBS_UP"] = "👍 ",
   ["THUMBS_DOWN"] = "👎 ",
-  ["LAUGH"] = "😀 ",
+  ["LAUGH"] = "😄 ",
   ["HOORAY"] = "🎉 ",
   ["CONFUSED"] = "😕 ",
   ["HEART"] = "❤️ ",
@@ -163,35 +190,27 @@ M.reaction_map = {
   ["EYES"] = "👀 ",
 }
 
----@param tbl unknown[]
+---@generic TItem
+---@param tbl TItem[]
 ---@param first integer
 ---@param last integer
 ---@param step integer?
----@return unknown[]
+---@return TItem[]
 function M.tbl_slice(tbl, first, last, step)
-  local sliced = {}
+  local sliced = {} ---@type any[]
   for i = first or 1, last or #tbl, step or 1 do
     sliced[#sliced + 1] = tbl[i]
   end
   return sliced
 end
 
-function M.tbl_concat(a, b)
-  local result = {}
-  for i, v in ipairs(a) do
-    result[i] = v
-  end
-  for i, v in ipairs(b) do
-    result[#a + i] = v
-  end
-
-  return result
-end
-
+---@diagnostic disable-next-line: duplicate-set-field
 function table.pack(...)
   return { n = select("#", ...), ... }
 end
 
+---@param s any
+---@return boolean
 function M.is_blank(s)
   return (
     s == nil
@@ -201,6 +220,8 @@ function M.is_blank(s)
   )
 end
 
+---@param url string
+---@param aliases table<string, string>
 function M.parse_remote_url(url, aliases)
   -- filesystem path
   if vim.startswith(url, "/") or vim.startswith(url, ".") then
@@ -217,6 +238,7 @@ function M.parse_remote_url(url, aliases)
   url = string.gsub(url, "^[^@]+@", "")
   -- if url contains two slashes
   local segments = vim.split(url, "/")
+  ---@type string, string
   local host, repo
   if #segments == 3 or (#segments == 4 and segments[4] == "") then
     host = segments[1]
@@ -229,9 +251,11 @@ function M.parse_remote_url(url, aliases)
 
   for alias, rhost in pairs(aliases) do
     alias = alias:gsub("%-", "%%-")
+    ---@type string
     host = host:gsub("^" .. alias .. "$", rhost, 1)
   end
   if not M.is_blank(host) and not M.is_blank(repo) then
+    ---@type OctoRepo
     return {
       host = host,
       repo = repo,
@@ -240,18 +264,21 @@ function M.parse_remote_url(url, aliases)
 end
 
 ---Parse local git remotes from git cli
----@return OctoRepo[]
 function M.parse_git_remote()
   local conf = config.values
   local aliases = conf.ssh_aliases
+  ---@diagnostic disable-next-line: missing-fields
   local job = Job:new { command = "git", args = { "remote", "-v" }, cwd = vim.fn.getcwd() }
   job:sync()
   local stderr = table.concat(job:stderr_result(), "\n")
   if not M.is_blank(stderr) then
     return {}
   end
+  ---@type table<string, OctoRepo>
   local remotes = {}
-  for _, line in ipairs(job:result()) do
+  for _, line in
+    ipairs(job:result() --[[@as string[] ]])
+  do
     local name, url = line:match "^(%S+)%s+(%S+)"
     if name then
       local remote = M.parse_remote_url(url, aliases)
@@ -265,7 +292,7 @@ end
 
 ---Returns first host and repo information found in a list of remote values
 ---If no argument is provided, defaults to matching against config's default remote
----@param remote table | nil list of local remotes to match against
+---@param remote string[] | nil list of local remotes to match against
 ---@return OctoRepo
 function M.get_remote(remote)
   local conf = config.values
@@ -279,6 +306,46 @@ function M.get_remote(remote)
   return {
     host = "github.com",
     repo = nil,
+  }
+end
+
+---@param repo string
+---@param number integer
+function M.open_buffer(repo, number)
+  local owner, name = M.split_repo(repo)
+  -- Combined query: issueOrPullRequest covers issues+PRs; discussion is a
+  -- separate field. GitHub returns a partial error when discussion is not
+  -- found, but data is still intact, so we read stdout directly and ignore
+  -- the expected NOT_FOUND partial errors.
+  gh.api.graphql {
+    query = queries.issue_kind,
+    fields = { owner = owner, name = name, number = number },
+    opts = {
+      cb = function(stdout, _stderr)
+        if M.is_blank(stdout) then
+          M.error("No issue, PR, or discussion found with number: " .. number)
+          return
+        end
+        ---@type boolean, octo.queries.IssueKind
+        local ok, decoded = pcall(vim.json.decode, stdout)
+        if not ok or not decoded.data then
+          M.error("No issue, PR, or discussion found with number: " .. number)
+          return
+        end
+        local repo_data = decoded.data.repository
+        local iop = repo_data.issueOrPullRequest
+        local discussion = repo_data.discussion
+        if not M.is_blank(iop) and iop.__typename == "Issue" then
+          M.get_issue(number, repo)
+        elseif not M.is_blank(iop) and iop.__typename == "PullRequest" then
+          M.get_pull_request(number, repo)
+        elseif not M.is_blank(discussion) and discussion.__typename == "Discussion" then
+          M.get_discussion(number, repo)
+        else
+          M.error("No issue, PR, or discussion found with number: " .. number)
+        end
+      end,
+    },
   }
 end
 
@@ -306,10 +373,13 @@ function M.get_remote_host(remote)
   return M.get_remote(remote).host
 end
 
+---@param commit string
+---@param cb fun(exists: boolean)
 function M.commit_exists(commit, cb)
   if not Job then
     return
   end
+  ---@diagnostic disable-next-line: missing-fields
   Job:new({
     enable_recording = true,
     command = "git",
@@ -373,7 +443,7 @@ function M.create_milestone(title, description)
     return
   end
 
-  local owner, name = M.split_repo(M.get_remote_name())
+  local owner, name = M.split_repo(M.get_remote_name() --[[@as string]])
   local endpoint = string.format("repos/%s/%s/milestones", owner, name)
 
   gh.api.post {
@@ -393,36 +463,72 @@ function M.create_milestone(title, description)
   }
 end
 
+---Extract progress information from a milestone payload
+---@param milestone { title: string, state: string, openIssueCount: number?, closedIssueCount: number?, progressPercentage: number? }?
+---@return { open: number, closed: number, total: number, percentage: number }?
+function M.get_milestone_progress(milestone)
+  if not milestone or not milestone.openIssueCount then
+    return nil
+  end
+
+  local open = milestone.openIssueCount or 0
+  local closed = milestone.closedIssueCount or 0
+  local total = open + closed
+
+  if total == 0 then
+    return nil
+  end
+
+  return {
+    open = open,
+    closed = closed,
+    total = total,
+    percentage = math.floor(milestone.progressPercentage or 0),
+  }
+end
+
+local function branch_switch_message()
+  local output = vim.fn.system "git branch --show-current"
+  M.info("Switched to " .. vim.fn.trim(output))
+end
+
 function M.develop_issue(issue_repo, issue_number, branch_repo)
   if M.is_blank(branch_repo) then
     branch_repo = M.get_remote_name()
   end
 
-  local args = { "issue", "develop", "--repo", issue_repo, issue_number, "--checkout", "--branch-repo", branch_repo }
-
-  gh.run {
-    args = args,
-    cb = function(stdout, stderr)
-      if stderr and not M.is_blank(stderr) then
-        M.error(stderr)
-      elseif stdout then
-        local output = vim.fn.system "git branch --show-current"
-        M.info("Switched to " .. output)
-      end
-    end,
+  gh.issue.develop {
+    issue_number,
+    repo = issue_repo,
+    checkout = true,
+    branch_repo = branch_repo,
+    opts = {
+      cb = gh.create_callback {
+        success = branch_switch_message,
+      },
+    },
   }
 end
 
+---@param path string
+---@param commit string
+---@param cb fun(lines: string[])
 function M.get_file_at_commit(path, commit, cb)
   if not Job then
     return
   end
+  ---@diagnostic disable-next-line: missing-fields
   local job = Job:new {
     enable_recording = true,
     command = "git",
     args = { "show", string.format("%s:%s", commit, path) },
   }
+  ---@type string[]?
   local result = job:sync()
+  if not result then
+    M.error "Failed to get file contents"
+    return
+  end
   local output = table.concat(result, "\n")
   cb(vim.split(output, "\n"))
 end
@@ -439,8 +545,14 @@ function M.in_pr_repo()
   end
 
   local local_repo = M.get_remote_name()
-  if buffer.node.baseRepository.nameWithOwner ~= local_repo then
-    M.error(string.format("Not in PR repo. Expected %s, got %s", buffer.node.baseRepository.nameWithOwner, local_repo))
+  if buffer:pullRequest().baseRepository.nameWithOwner ~= local_repo then
+    M.error(
+      string.format(
+        "Not in PR repo. Expected %s, got %s",
+        buffer:pullRequest().baseRepository.nameWithOwner,
+        local_repo
+      )
+    )
     return false
   else
     return true
@@ -482,6 +594,7 @@ end
 --
 -- this is useful when you want to determine if the currently checked out branch
 -- maps to a PR HEAD, when 'gh pr checkout' is used.
+---@param pr PullRequest
 function M.get_upstream_branch_from_config(pr)
   local branch_cmd = "git rev-parse --abbrev-ref HEAD"
   local branch = vim.fn.system(branch_cmd)
@@ -536,6 +649,7 @@ end
 -- the remote and branch information is stored in the branch's git config values
 -- The gh CLI tool stores remote info directly in {branch.{branch}.x} configuration
 -- fields and does not create a remote
+---@param pr PullRequest
 function M.in_pr_branch_config_tracked(pr)
   return M.get_upstream_branch_from_config(pr):lower() == pr.head_ref_name
 end
@@ -547,52 +661,54 @@ function M.in_pr_branch(pr)
   return M.in_pr_branch_locally_tracked(pr) or M.in_pr_branch_config_tracked(pr)
 end
 
+---@param pr_number integer
 function M.checkout_pr(pr_number)
-  gh.run {
-    args = { "pr", "checkout", pr_number },
-    cb = function(stdout, stderr)
-      if stderr and not M.is_blank(stderr) then
-        M.error(stderr)
-      elseif stdout then
-        local output = vim.fn.system "git branch --show-current"
-        M.info("Switched to " .. output)
-      end
-    end,
+  gh.pr.checkout {
+    pr_number,
+    opts = {
+      cb = gh.create_callback {
+        success = branch_switch_message,
+      },
+    },
   }
 end
 
 ---@class CheckoutPrSyncOpts
 ---@field repo string
 ---@field pr_number number
----@field timeout number
 
 ---@param opts CheckoutPrSyncOpts
 ---@return nil
 function M.checkout_pr_sync(opts)
-  if not Job then
-    return
-  end
-  Job:new({
-    enable_recording = true,
-    command = "gh",
-    args = { "pr", "checkout", opts.pr_number, "--repo", opts.repo },
-    on_exit = vim.schedule_wrap(function()
-      local output = vim.fn.system "git branch --show-current"
-      M.info("Switched to " .. output)
-    end),
-  }):sync(opts.timeout)
+  gh.pr.checkout {
+    opts.pr_number,
+    repo = opts.repo,
+    opts = {
+      mode = "sync",
+    },
+  }
+  branch_switch_message()
 end
+
+M.merge_queue_to_flag = {
+  queue = "--queue",
+  auto = "--auto",
+}
 
 M.merge_method_to_flag = {
   squash = "--squash",
   rebase = "--rebase",
-  commit = "--merge",
+  merge = "--merge",
 }
 
+---@param args string[]
+---@param method string
 function M.insert_merge_flag(args, method)
   table.insert(args, M.merge_method_to_flag[method])
 end
 
+---@param args string[]
+---@param delete boolean
 function M.insert_delete_flag(args, delete)
   if delete then
     table.insert(args, "--delete-branch")
@@ -612,6 +728,7 @@ function M.merge_pr(pr_number)
   M.insert_merge_flag(args, conf.default_merge_method)
   M.insert_delete_flag(args, conf.default_delete_branch)
 
+  ---@diagnostic disable-next-line: missing-fields
   Job:new({
     command = "gh",
     args = args,
@@ -628,15 +745,80 @@ function M.merge_pr(pr_number)
   }):start()
 end
 
----Formats a string as a date
-function M.format_date(date_string)
-  if date_string == nil then
-    return ""
+--- Formats a integer a large integer by taking the most significant digits with a suffix.
+--- e.g. 123456789 -> 12.3m
+---@param n integer
+---@param is_capitalized boolean
+function M.format_large_int(n, is_capitalized)
+  if n < 1000 then
+    return tostring(n)
+  end
+  local suffixes = is_capitalized and { "K", "M", "B", "T" } or { "k", "m", "b", "t" }
+  local i = 0
+  while n >= 1000 do
+    i = i + 1
+    n = n / 1000
+  end
+  return string.format("%.1f%s", n, suffixes[i])
+end
+
+---Formats number of seconds as a duration string
+---@param seconds integer
+---@return string
+function M.format_seconds(seconds)
+  if seconds < 60 then
+    return seconds .. "s"
+  end
+  local minutes = math.floor(seconds / 60)
+  seconds = seconds % 60
+  if minutes < 60 then
+    if seconds == 0 then
+      return string.format("%dm", minutes)
+    end
+    return string.format("%dm%ds", minutes, seconds)
+  end
+  local hours = math.floor(minutes / 60)
+  minutes = minutes % 60
+  if hours < 24 then
+    if minutes == 0 then
+      return string.format("%dh", hours)
+    end
+    return string.format("%dh%dm", hours, minutes)
+  end
+  local days = math.floor(hours / 24)
+  hours = hours % 24
+  if hours == 0 then
+    return string.format("%dd", days)
+  end
+  return string.format("%dd%dh", days, hours)
+end
+
+---Formats a Unix epoch timestamp as relative time until that moment
+---@param unix_timestamp number|string Unix epoch seconds
+---@return string Formatted relative time (e.g., "54m 12s")
+function M.format_reset_time(unix_timestamp)
+  local timestamp = tonumber(unix_timestamp)
+  if not timestamp then
+    return "unknown"
   end
 
+  local now = os.time()
+  local seconds_until = timestamp - now
+
+  if seconds_until <= 0 then
+    return "now"
+  end
+
+  return M.format_seconds(seconds_until)
+end
+
+---Formats a string as a date
+---@param date_string string ISO 8601 date string in UTC format
+---@return integer time in seconds since epoch
+function M.parse_utc_date(date_string)
   -- Parse the input date string (assumed to be in UTC)
   local year, month, day, hour, min, sec = date_string:match "(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z"
-  local parsedTimeUTC = os.time {
+  return os.time {
     year = year,
     month = month,
     day = day,
@@ -645,10 +827,62 @@ function M.format_date(date_string)
     sec = sec,
     isdst = false, -- Input is in UTC
   }
+end
+
+---Relative date options
+---@class DateOpts
+---@field minutes? integer
+---@field hours? integer
+---@field days? integer
+---@field weeks? integer
+
+---@param opts DateOpts
+---@param reference? string|osdate|number Optional reference date (ISO string or os.time() or os.date table)
+function M.relative_date(opts, reference)
+  ---@type integer
+  local ref_ts
+  if type(reference) == "string" then
+    ref_ts = M.parse_utc_date(reference)
+  elseif type(reference) == "table" then
+    ref_ts = os.time(reference)
+  elseif type(reference) == "number" then
+    ref_ts = reference
+  else
+    ref_ts = os.time()
+  end
+
+  local delta = (opts.minutes or 0) * 60
+    + (opts.hours or 0) * 3600
+    + (opts.days or 0) * 86400
+    + (opts.weeks or 0) * 604800
+  local new_ts = ref_ts - delta
+
+  return os.date("!%Y-%m-%dT%H:%M:%SZ", new_ts)
+end
+
+---@param start_date string
+---@param end_date string
+---@return integer number of seconds between the two dates
+function M.seconds_between(start_date, end_date)
+  return os.difftime(M.parse_utc_date(end_date), M.parse_utc_date(start_date))
+end
+
+---Formats a string as a date
+---@param date_string string ISO 8601 date string in UTC format
+---@param round_under_one_minute? boolean defaults to true
+---@return string
+function M.format_date(date_string, round_under_one_minute)
+  if date_string == nil then
+    return ""
+  end
+
+  round_under_one_minute = round_under_one_minute == nil and true or round_under_one_minute
+
+  local parsedTimeUTC = M.parse_utc_date(date_string)
 
   -- Get the offset of your local time zone from UTC
   local localTime = os.time()
-  local utcTime = os.time(os.date "!*t")
+  local utcTime = os.time(os.date "!*t" --[[@as osdateparam]])
   local timeZoneOffset = os.difftime(localTime, utcTime)
 
   -- Convert the parsed UTC time to local time
@@ -676,9 +910,11 @@ function M.format_date(date_string)
   if days > 30 then
     local dateOutput = os.date("*t", parsedTimeLocal)
     if dateOutput.year == os.date("*t", localTime).year then
-      return os.date("%B %d", parsedTimeLocal) -- "Month Day"
+      -- "Month Day"
+      return os.date("%B %d", parsedTimeLocal) --[[@as string]]
     else
-      return os.date("%Y %B %d", parsedTimeLocal) -- "Year Month Day"
+      -- "Year Month Day"
+      return os.date("%Y %B %d", parsedTimeLocal) --[[@as string]]
     end
   end
 
@@ -689,12 +925,15 @@ function M.format_date(date_string)
     return hours .. " hour" .. (hours ~= 1 and "s" or "") .. suffix
   elseif minutes > 0 then
     return minutes .. " minute" .. (minutes ~= 1 and "s" or "") .. suffix
+  elseif round_under_one_minute then
+    return "now"
   else
     return seconds .. " second" .. (seconds ~= 1 and "s" or "") .. suffix
   end
 end
 
 ---Gets repo internal GitHub ID
+---@param repo string
 function M.get_repo_id(repo)
   if repo_id_cache[repo] then
     return repo_id_cache[repo]
@@ -720,6 +959,7 @@ function M.cwd_is_git()
 end
 
 ---Gets repo info
+---@param repo string
 function M.get_repo_info(repo)
   if repo_info_cache[repo] then
     return repo_info_cache[repo]
@@ -732,12 +972,18 @@ function M.get_repo_info(repo)
     jq = ".data.repository",
     opts = { mode = "sync" },
   }
+  if not output then
+    M.error "Failed to get repo info"
+    return
+  end
+  ---@type octo.Repository
   local info = vim.json.decode(output)
   repo_info_cache[repo] = info
   return info
 end
 
 ---Gets repo's templates
+---@param repo string
 function M.get_repo_templates(repo)
   if repo_templates_cache[repo] then
     return repo_templates_cache[repo]
@@ -750,6 +996,11 @@ function M.get_repo_templates(repo)
     jq = ".data.repository",
     opts = { mode = "sync" },
   }
+  if not output then
+    M.error "Failed to get repo templates"
+    return
+  end
+  ---@type octo.queries.RepositoryTemplates.data.repository
   local templates = vim.json.decode(output)
 
   -- add an option to not use a template
@@ -764,6 +1015,8 @@ function M.get_repo_templates(repo)
   return templates
 end
 
+---@param text string
+---@param cb fun(results: any[], page: any): nil
 function M.callback_per_page(text, cb)
   local results = {}
   local page_output = vim.split(text, "\n")
@@ -781,7 +1034,8 @@ function M.get_pages(text)
   return M.callback_per_page(text, table.insert)
 end
 
---- Helper method to aggregate an API paginated response
+---Helper method to aggregate an API paginated response
+---@param text string
 function M.get_flatten_pages(text)
   return M.callback_per_page(text, vim.list_extend)
 end
@@ -797,8 +1051,10 @@ function M.aggregate_pages(text, aggregation_key)
   local responses = M.get_pages(text)
   local base_resp = responses[1]
   if #responses > 1 then
+    ---@type any
     local base_page = M.get_nested_prop(base_resp, aggregation_key)
     for i = 2, #responses do
+      ---@type any
       local extra_page = M.get_nested_prop(responses[i], aggregation_key)
       vim.list_extend(base_page, extra_page)
     end
@@ -821,72 +1077,22 @@ function M.get_nested_prop(obj, prop)
   end
 end
 
---- Escapes a characters on a string to be used as a JSON string
-function M.escape_char(string)
-  return string.gsub(string, "[\\]", {
+---Escapes a characters on a string to be used as a JSON string
+---@param s string
+---@return string
+function M.escape_char(s)
+  local escaped = string.gsub(s, "[\\]", {
     ["\\"] = "\\\\",
   })
+  return escaped
 end
 
---- Extracts repo and number from Octo command varargs
----@param ... string|number
----@return string? repo
----@return integer? number
-function M.get_repo_number_from_varargs(...)
-  local repo, number ---@type string|nil, integer|nil
-  local args = table.pack(...)
-  if args.n == 0 then
-    M.error "Missing arguments"
-    return
-  elseif args.n == 1 then
-    -- eg: Octo issue 1
-    repo = M.get_remote_name()
-    number = tonumber(args[1])
-  elseif args.n == 2 then
-    -- eg: Octo issue 1 pwntester/octo.nvim
-    repo = args[2]
-    number = tonumber(args[1])
-  else
-    M.error "Unexpected arguments"
-    return
-  end
-  if not repo then
-    M.error "Can not find repo name"
-    return
-  end
-  if type(repo) ~= "string" then
-    M.error(("Expected repo name, received %s"):format(args[2]))
-    return
-  end
-  if not number or type(number) ~= "number" then
-    M.error(("Expected issue/PR number, received %s"):format(args[1]))
-    return
-  end
-  return repo, number
-end
-
---- Get the URI for a repository
-function M.get_repo_uri(_, repo)
-  return string.format("octo://%s/repo", repo)
-end
-
---- Get the URI for an issue
-function M.get_issue_uri(...)
-  local repo, number = M.get_repo_number_from_varargs(...)
-  return string.format("octo://%s/issue/%s", repo, number)
-end
-
---- Get the URI for an pull request
-function M.get_pull_request_uri(...)
-  local repo, number = M.get_repo_number_from_varargs(...)
-  return string.format("octo://%s/pull/%s", repo, number)
-end
-
-function M.get_discussion_uri(...)
-  local repo, number = M.get_repo_number_from_varargs(...)
-
-  return string.format("octo://%s/discussion/%s", repo, number)
-end
+--- Backwards compatible wrapper
+M.get_repo_uri = uri.get_repo_uri
+M.get_issue_uri = uri.get_issue_uri
+M.get_pull_request_uri = uri.get_pull_request_uri
+M.get_discussion_uri = uri.get_discussion_uri
+M.get_release_uri = uri.get_release_uri
 
 ---Helper method opening octo buffers
 function M.get(kind, ...)
@@ -898,6 +1104,8 @@ function M.get(kind, ...)
     M.get_discussion(...)
   elseif kind == "repo" then
     M.get_repo(...)
+  elseif kind == "release" then
+    M.get_release(...)
   end
 end
 
@@ -917,14 +1125,25 @@ function M.get_discussion(...)
   vim.cmd("edit " .. M.get_discussion_uri(...))
 end
 
+function M.get_release(...)
+  vim.cmd("edit " .. M.get_release_uri(...))
+end
+
+---@param url string
+---@return string?, string?, string?, string?
 function M.parse_url(url)
-  local repo, kind, number = string.match(url, constants.URL_ISSUE_PATTERN)
+  local hostname, repo, kind, number = string.match(url, constants.URL_ISSUE_PATTERN)
   if repo and number and kind == "issues" then
-    return repo, number, "issue"
+    return hostname, repo, number, "issue"
   elseif repo and number and kind == "pull" then
-    return repo, number, kind
+    return hostname, repo, number, kind
   elseif repo and number and kind == "discussions" then
-    return repo, number, "discussion"
+    return hostname, repo, number, "discussion"
+  elseif not repo then
+    hostname, repo, kind, number = string.match(url, constants.URL_RELEASE_PATTERN)
+    if repo and number and kind == "releases" then
+      return hostname, repo, number, "release"
+    end
   end
 end
 
@@ -932,39 +1151,47 @@ end
 ---@param repo string
 ---@param commit string
 ---@param path string
----@param cb function
+---@param cb fun(lines: string[]): nil
 function M.get_file_contents(repo, commit, path, cb)
   local owner, name = M.split_repo(repo)
-  local query = graphql("file_content_query", owner, name, commit, path)
-  gh.run {
-    args = { "api", "graphql", "-f", string.format("query=%s", query) },
-    cb = function(output, stderr)
-      if stderr and not M.is_blank(stderr) then
-        M.error(stderr)
-      elseif output then
-        local resp = vim.json.decode(output)
-        local blob = resp.data.repository.object
-        local lines = {}
-        if blob and blob ~= vim.NIL and type(blob.text) == "string" then
-          lines = vim.split(blob.text, "\n")
-        end
-        cb(lines)
-      end
-    end,
+  gh.api.graphql {
+    query = queries.file_content,
+    f = { owner = owner, name = name, expression = commit .. ":" .. path },
+    jq = ".data.repository.object.text",
+    opts = {
+      cb = gh.create_callback {
+        success = function(blob)
+          local lines = {}
+          if blob then
+            lines = vim.split(blob, "\n")
+          end
+          cb(lines)
+        end,
+      },
+    },
   }
 end
 
+---@generic TParams
+---@param delay integer
+---@param callback fun(...: TParams)
+---@param ... TParams
 function M.set_timeout(delay, callback, ...)
-  local timer = vim.loop.new_timer()
+  local timer = vim.uv.new_timer()
+  if not timer then
+    M.error "Failed to create timer"
+    return
+  end
   local args = { ... }
-  vim.loop.timer_start(timer, delay, 0, function()
-    vim.loop.timer_stop(timer)
-    vim.loop.close(timer)
+  vim.uv.timer_start(timer, delay, 0, function()
+    vim.uv.timer_stop(timer)
+    vim.uv.close(timer)
     callback(unpack(args))
   end)
   return timer
 end
 
+---@param bufnr integer
 function M.getwin4buf(bufnr)
   local tabpage = vim.api.nvim_get_current_tabpage()
   local wins = vim.api.nvim_tabpage_list_wins(tabpage)
@@ -976,6 +1203,8 @@ function M.getwin4buf(bufnr)
   return -1
 end
 
+---@param start_col integer
+---@param end_col integer
 function M.cursor_in_col_range(start_col, end_col)
   local cursor = vim.api.nvim_win_get_cursor(0)
   local col = cursor[2] + 1
@@ -987,12 +1216,16 @@ function M.cursor_in_col_range(start_col, end_col)
   return false
 end
 
+---@param repo string
 function M.split_repo(repo)
   local owner = vim.split(repo, "/")[1]
   local name = vim.split(repo, "/")[2]
   return owner, name
 end
 
+---@param pattern string
+---@param line? string
+---@param offset? integer
 function M.extract_pattern_at_cursor(pattern, line, offset)
   line = line or vim.api.nvim_get_current_line()
   offset = offset or 0
@@ -1003,7 +1236,9 @@ function M.extract_pattern_at_cursor(pattern, line, offset)
   if #res == 0 then
     return
   end
+  ---@type integer
   local start_col = res[1]
+  ---@type integer
   local end_col = res[2]
   if M.cursor_in_col_range(offset + start_col, offset + end_col) then
     return unpack(M.tbl_slice(res, 3, #res))
@@ -1013,7 +1248,9 @@ function M.extract_pattern_at_cursor(pattern, line, offset)
   return M.extract_pattern_at_cursor(pattern, line:sub(end_col + 1), offset + end_col)
 end
 
+---@param current_repo string
 function M.extract_issue_at_cursor(current_repo)
+  ---@type string?, string?
   local repo, number = M.extract_pattern_at_cursor(constants.LONG_ISSUE_PATTERN)
   if not repo or not number then
     number = M.extract_pattern_at_cursor(constants.SHORT_ISSUE_PATTERN)
@@ -1028,27 +1265,39 @@ function M.extract_issue_at_cursor(current_repo)
     end
   end
   if not repo or not number then
-    repo, _, number = M.extract_pattern_at_cursor(constants.URL_ISSUE_PATTERN)
+    _, repo, _, number = M.extract_pattern_at_cursor(constants.URL_ISSUE_PATTERN)
   end
-  return repo, number
+  if not repo or not number then
+    local url = M.extract_pattern_at_cursor(constants.MARKDOWN_URL_PATTERN)
+    if url then
+      ---@type string?, string?, string?, string?
+      _, repo, _, number = url:match(constants.URL_ISSUE_PATTERN)
+    end
+  end
+  local casted_number = tonumber(number)
+  return repo, casted_number and math.floor(casted_number) or nil
 end
 
+---@param str string
+---@param pattern string
 function M.pattern_split(str, pattern)
   -- https://gist.github.com/boredom101/0074f1af6bd5cd6c7848ac6af3e88e85
-  local words = {}
+  local words = {} ---@type string[]
   for word in str:gmatch(pattern) do
     words[#words + 1] = word
   end
   return words
 end
 
+---@param text string
+---@param width integer
 function M.text_wrap(text, width)
   -- https://gist.github.com/boredom101/0074f1af6bd5cd6c7848ac6af3e88e85
 
   width = width or math.floor((vim.fn.winwidth(0) * 3) / 4)
   local lines = M.pattern_split(text, "[^\r\n]+")
-  local widthLeft
-  local result = {}
+  local widthLeft ---@type integer
+  local result = {} ---@type string[]
   local line = {}
 
   -- Insert each source line into the result, one-by-one
@@ -1098,6 +1347,7 @@ function M.text_wrap(text, width)
   return result
 end
 
+---@param reaction_groups octo.ReactionGroupsFragment.reactionGroups[]
 function M.count_reactions(reaction_groups)
   local reactions_count = 0
   for _, group in ipairs(reaction_groups) do
@@ -1108,8 +1358,9 @@ function M.count_reactions(reaction_groups)
   return reactions_count
 end
 
+---@param bufnr integer
 function M.get_sorted_comment_lines(bufnr)
-  local lines = {}
+  local lines = {} ---@type integer[]
   local marks = vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_COMMENT_NS, 0, -1, { details = true })
   for _, mark in ipairs(marks) do
     table.insert(lines, mark[2])
@@ -1118,6 +1369,7 @@ function M.get_sorted_comment_lines(bufnr)
   return lines
 end
 
+---@param bufnr integer
 function M.is_thread_placed_in_buffer(thread, bufnr)
   local split, path = M.get_split_and_path(bufnr)
   if split == thread.diffSide and path == thread.path then
@@ -1126,6 +1378,8 @@ function M.is_thread_placed_in_buffer(thread, bufnr)
   return false
 end
 
+---@param bufnr integer
+---@return string?, string?
 function M.get_split_and_path(bufnr)
   local ok, props = pcall(vim.api.nvim_buf_get_var, bufnr, "octo_diff_props")
   if ok and props then
@@ -1133,6 +1387,7 @@ function M.get_split_and_path(bufnr)
   end
 end
 
+---@param bufnr integer
 function M.in_diff_window(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   local ok, props = pcall(vim.api.nvim_buf_get_var, bufnr, "octo_diff_props")
@@ -1144,15 +1399,16 @@ end
 
 -- clear buffer undo history
 function M.clear_history()
-  if true then
-    return
-  end
+  ---@type integer
   local old_undolevels = vim.o.undolevels
   vim.o.undolevels = -1
   vim.cmd [[exe "normal a \<BS>"]]
   vim.o.undolevels = old_undolevels
 end
 
+---@param value number
+---@param min number
+---@param max number
 function M.clamp(value, min, max)
   if value < min then
     return min
@@ -1163,13 +1419,7 @@ function M.clamp(value, min, max)
   return value
 end
 
-function M.enum(t)
-  for i, v in ipairs(t) do
-    t[v] = i
-  end
-  return t
-end
-
+---@param name string
 function M.find_named_buffer(name)
   for _, v in ipairs(vim.api.nvim_list_bufs()) do
     if vim.fn.bufname(v) == name then
@@ -1179,6 +1429,7 @@ function M.find_named_buffer(name)
   return nil
 end
 
+---@param name string
 function M.wipe_named_buffer(name)
   local bn = M.find_named_buffer(name)
   if bn then
@@ -1196,6 +1447,8 @@ function M.wipe_named_buffer(name)
   end
 end
 
+---@param s string
+---@param new_length integer
 function M.str_shorten(s, new_length)
   if string.len(s) > new_length - 1 then
     return "…" .. s:sub(string.len(s) - new_length + 1, string.len(s))
@@ -1212,10 +1465,12 @@ function M.path_relative(path, relative_to)
   return p
 end
 
+---@param path string
 function M.path_to_matching_str(path)
   return path:gsub("(%-)", "(%%-)"):gsub("(%.)", "(%%.)"):gsub("(%_)", "(%%_)")
 end
 
+---@param path string
 function M.path_add_trailing(path)
   if path:sub(-1) == path_sep then
     return path
@@ -1242,6 +1497,7 @@ function M.path_parent(path, remove_trailing)
   return path
 end
 
+---@param path string
 function M.path_remove_trailing(path)
   local p, _ = path:gsub(path_sep .. "$", "")
   return p
@@ -1259,22 +1515,26 @@ function M.path_basename(path)
   return path:sub(i + 1, #path)
 end
 
+---@param path string
+---@return string?
 function M.path_extension(path)
   path = M.path_basename(path)
   return path:match ".*%.(.*)"
 end
 
+---@param paths string[]
 function M.path_join(paths)
   return table.concat(paths, path_sep)
 end
 
---- Extract diffhunks from a diff file
+---Extract diffhunks from a diff file
+---@param diff string
 function M.extract_diffhunks_from_diff(diff)
   local lines = vim.split(diff, "\n")
-  local diffhunks = {}
+  local diffhunks = {} ---@type table<string, string>
   local current_diffhunk = {}
-  local current_path
-  local state
+  local current_path ---@type string
+  local state ---@type string
   for _, line in ipairs(lines) do
     if vim.startswith(line, "diff --git ") then
       if #current_diffhunk > 0 then
@@ -1299,7 +1559,8 @@ function M.extract_diffhunks_from_diff(diff)
   return diffhunks
 end
 
---- Calculate valid comment ranges
+---Calculate valid comment ranges
+---@param patch string?
 function M.process_patch(patch)
   -- @@ -from,no-of-lines in the file before  +from,no-of-lines in the file after @@
   -- The no-of-lines values may not be immediately obvious.
@@ -1311,12 +1572,13 @@ function M.process_patch(patch)
   if not patch then
     return
   end
-  local hunks = {}
-  local left_ranges = {}
-  local right_ranges = {}
+  local hunks = {} ---@type string[]
+  local left_ranges = {} ---@type [integer, integer][]
+  local right_ranges = {} ---@type [integer, integer][]
   local hunk_strings = vim.split(patch:gsub("^@@", ""), "\n@@")
   for _, hunk in ipairs(hunk_strings) do
     local header = vim.split(hunk, "\n")[1]
+    ---@type integer?, integer?, integer, integer, integer, integer
     local found, _, left_start, left_length, right_start, right_length =
       string.find(header, "^%s*%-(%d+),(%d+)%s+%+(%d+),(%d+)%s*@@")
     if found then
@@ -1324,6 +1586,7 @@ function M.process_patch(patch)
       table.insert(left_ranges, { tonumber(left_start), math.max(left_start + left_length - 1, 0) })
       table.insert(right_ranges, { tonumber(right_start), math.max(right_start + right_length - 1, 0) })
     else
+      ---@type integer?, integer?, integer, integer, integer
       found, _, left_start, left_length, right_start = string.find(header, "^%s*%-(%d+),(%d+)%s+%+(%d+)%s*@@")
       if found then
         right_length = right_start + 1
@@ -1336,7 +1599,8 @@ function M.process_patch(patch)
   return hunks, left_ranges, right_ranges
 end
 
--- calculate GutHub diffstat histogram bar
+---calculate GitHub diffstat histogram bar
+---@param stats { additions: integer, deletions: integer }
 function M.diffstat(stats)
   -- round up to closest multiple of 5
   local total = stats.additions + stats.deletions
@@ -1366,6 +1630,8 @@ function M.diffstat(stats)
   }
 end
 
+---@param bufnr integer
+---@param mark vim.api.keyset.get_extmark_item_by_id
 function M.get_extmark_region(bufnr, mark)
   -- extmarks are placed on
   -- start line - 1 (except for line 0)
@@ -1396,25 +1662,12 @@ function M.fork_repo()
   M.info(vim.fn.system('echo "n" | gh repo fork ' .. buffer.repo .. " 2>&1 | cat "))
 end
 
-function M.notify(msg, level)
-  if level == 1 then
-    level = vim.log.levels.INFO
-  elseif level == 2 then
-    level = vim.log.levels.ERROR
-  else
-    level = vim.log.levels.INFO
-  end
-  vim.notify(msg, level, { title = "Octo.nvim" })
-end
+---For backward compatibility
+M.notify = notify.notify
+M.info = notify.info
+M.error = notify.error
 
-function M.info(msg)
-  vim.notify(msg, vim.log.levels.INFO, { title = "Octo.nvim" })
-end
-
-function M.error(msg)
-  vim.notify(msg, vim.log.levels.ERROR, { title = "Octo.nvim" })
-end
-
+---@param cb fun(pr: PullRequest):nil
 function M.get_pull_request_for_current_branch(cb)
   gh.run {
     args = { "pr", "view", "--json", "id,number,headRepositoryOwner,headRepository,isCrossRepository,url" },
@@ -1423,9 +1676,18 @@ function M.get_pull_request_for_current_branch(cb)
         M.error "No pr found for current branch"
         return
       end
+      ---@class octo.PullRequestViewJson
+      ---@field id string
+      ---@field number integer
+      ---@field headRepositoryOwner { login: string, name: string }
+      ---@field headRepository { name: string }
+      ---@field isCrossRepository boolean
+      ---@field url string
+
+      ---@type octo.PullRequestViewJson
       local pr = vim.json.decode(out)
-      local base_owner
-      local base_name
+      local base_owner ---@type string
+      local base_name ---@type string
       if pr.number then
         if pr.isCrossRepository then
           -- Parsing the pr url is the only way to get the target repo owner if the pr is cross repo
@@ -1438,6 +1700,7 @@ function M.get_pull_request_for_current_branch(cb)
             M.error "Failed to parse pr url"
             return
           end
+          ---@type fun(): string
           local iter = url_suffix:gmatch "[^/]+/"
           base_owner = iter():sub(1, -2)
           base_name = iter():sub(1, -2)
@@ -1448,35 +1711,38 @@ function M.get_pull_request_for_current_branch(cb)
         local number = pr.number
         local id = pr.id
         local query = graphql("pull_request_query", base_owner, base_name, number, _G.octo_pv2_fragment)
-        gh.run {
-          args = { "api", "graphql", "--paginate", "--jq", ".", "-f", string.format("query=%s", query) },
-          cb = function(output, stderr)
-            if stderr and not M.is_blank(stderr) then
-              vim.api.nvim_err_writeln(stderr)
-            elseif output then
-              local resp = M.aggregate_pages(output, "data.repository.pullRequest.timelineItems.nodes")
-              local obj = resp.data.repository.pullRequest
-              local Rev = require("octo.reviews.rev").Rev
-              local PullRequest = require("octo.model.pull-request").PullRequest
-              local pull_request = PullRequest:new {
-                repo = base_owner .. "/" .. base_name,
-                head_repo = obj.headRepository.nameWithOwner,
-                number = number,
-                id = id,
-                head_ref_name = obj.headRefName,
-                left = Rev:new(obj.baseRefOid),
-                right = Rev:new(obj.headRefOid),
-                files = obj.files.nodes,
-              }
-              cb(pull_request)
-            end
-          end,
+        gh.api.graphql {
+          f = { query = query },
+          paginate = true,
+          jq = ".",
+          opts = {
+            cb = gh.create_callback {
+              success = function(output)
+                local resp = M.aggregate_pages(output, "data.repository.pullRequest.timelineItems.nodes")
+                ---@type octo.PullRequest
+                local obj = resp.data.repository.pullRequest
+                local PullRequest = require "octo.model.pull-request"
+
+                local opts = {
+                  repo = base_owner .. "/" .. base_name,
+                  head_repo = obj.headRepository.nameWithOwner,
+                  number = number,
+                  id = id,
+                  head_ref_name = obj.headRefName,
+                }
+
+                PullRequest.create_with_merge_base(opts, obj, cb)
+              end,
+            },
+          },
         }
       end
     end,
   }
 end
 
+---@param winnr integer
+---@param bufnrs? integer[]
 local function close_preview_window(winnr, bufnrs)
   vim.schedule(function()
     -- exit if we are in one of ignored buffers
@@ -1492,9 +1758,9 @@ end
 
 --- Creates autocommands to close a preview window when events happen.
 ---
----@param events table list of events
----@param winnr number window id of preview window
----@param bufnrs table list of buffers where the preview window will remain visible
+---@param events string[] list of events
+---@param winnr integer window id of preview window
+---@param bufnrs integer[] list of buffers where the preview window will remain visible
 ---@see autocmd-events
 function M.close_preview_autocmd(events, winnr, bufnrs)
   local augroup = vim.api.nvim_create_augroup("preview_window_" .. winnr, {
@@ -1520,6 +1786,7 @@ function M.close_preview_autocmd(events, winnr, bufnrs)
   end
 end
 
+---@param login string
 function M.get_user_id(login)
   local id = gh.api.graphql {
     query = queries.user,
@@ -1532,9 +1799,10 @@ function M.get_user_id(login)
     return
   end
 
-  return id
+  return id --[[@as string]]
 end
 
+---@param label string
 function M.get_label_id(label)
   local buffer = M.get_current_buffer()
   if not buffer then
@@ -1562,12 +1830,14 @@ function M.get_label_id(label)
 end
 
 --- Generate maps from diffhunk line to code line:
+---@param diffhunk string
 function M.generate_position2line_map(diffhunk)
   local diffhunk_lines = vim.split(diffhunk, "\n")
   local diff_directive = diffhunk_lines[1]
+  ---@type integer, integer
   local left_offset, right_offset = string.match(diff_directive, "@@%s*%-(%d+),%d+%s%+(%d+)")
-  local right_side_lines = {}
-  local left_side_lines = {}
+  local right_side_lines = {} ---@type table<integer, integer>
+  local left_side_lines = {} ---@type table<integer, integer>
   local right_side_line = right_offset
   local left_side_line = left_offset
   for i = 2, #diffhunk_lines do
@@ -1591,6 +1861,7 @@ function M.generate_position2line_map(diffhunk)
   if right_offset == nil then
     right_offset = 0
   end
+  ---@type { left_side_lines: table<integer, integer>, right_side_lines: table<integer, integer>, right_offset: integer, left_offset: integer }
   return {
     left_side_lines = left_side_lines,
     right_side_lines = right_side_lines,
@@ -1599,9 +1870,11 @@ function M.generate_position2line_map(diffhunk)
   }
 end
 
---- Generates map from buffer line to diffhunk position
+---Generates map from buffer line to diffhunk position
+---@param diffhunk string
 function M.generate_line2position_map(diffhunk)
   local map = M.generate_position2line_map(diffhunk)
+  ---@type table<string, integer>, table<string, integer>
   local left_side_lines, right_side_lines = {}, {}
   for k, v in pairs(map.left_side_lines) do
     left_side_lines[tostring(v)] = k
@@ -1609,6 +1882,7 @@ function M.generate_line2position_map(diffhunk)
   for k, v in pairs(map.right_side_lines) do
     right_side_lines[tostring(v)] = k
   end
+  ---@type { left_side_lines: table<string, integer>, right_side_lines: table<string, integer>, right_offset: integer, left_offset: integer }
   return {
     left_side_lines = left_side_lines,
     right_side_lines = right_side_lines,
@@ -1617,7 +1891,8 @@ function M.generate_line2position_map(diffhunk)
   }
 end
 
---- Extract REST Id from comment
+---Extract REST Id from comment
+---@param comment_url string
 function M.extract_rest_id(comment_url)
   if M.is_blank(comment_url) then
     return
@@ -1653,9 +1928,13 @@ function M.apply_mappings(kind, bufnr)
   end
 end
 
--- Returns the starting and ending lines to be commented based on the calling context.
+---Returns the starting and ending lines to be commented based on the calling context.
+---@param calling_context "line" | "visual" | "motion"
+---@return integer|nil, integer|nil
 function M.get_lines_from_context(calling_context)
+  ---@type integer|nil
   local line_number_start = nil
+  ---@type integer|nil
   local line_number_end = nil
   if calling_context == "line" then
     line_number_start = vim.fn.line "."
@@ -1667,9 +1946,16 @@ function M.get_lines_from_context(calling_context)
     line_number_start = vim.fn.getpos("'[")[2]
     line_number_end = vim.fn.getpos("']")[2]
   end
+  -- Ensure line_number_start is always <= line_number_end
+  if line_number_start and line_number_end and line_number_start > line_number_end then
+    local temp = line_number_start
+    line_number_start = line_number_end
+    line_number_end = temp
+  end
   return line_number_start, line_number_end
 end
 
+---@param vim_mapping string
 function M.convert_vim_mapping_to_fzf(vim_mapping)
   local fzf_mapping = string.gsub(vim_mapping, "<[cC]%-(.*)>", "ctrl-%1")
   fzf_mapping = string.gsub(fzf_mapping, "<[amAM]%-(.*)>", "alt-%1")
@@ -1678,12 +1964,16 @@ end
 
 --- Logic to determine the state displayed for issue or PR
 ---@param isIssue boolean
----@param state string
----@param stateReason string | nil
+---@param state octo.IssueState|octo.PullRequestState
+---@param stateReason? octo.IssueStateReason
 ---@return string
 function M.get_displayed_state(isIssue, state, stateReason, isDraft)
   if isIssue and state == "CLOSED" then
-    return stateReason or state
+    return (not M.is_blank(stateReason) and stateReason) or state
+  end
+
+  if state == "CLOSED" or state == "MERGED" then
+    return state
   end
 
   if isDraft then
@@ -1694,9 +1984,9 @@ function M.get_displayed_state(isIssue, state, stateReason, isDraft)
 end
 
 --- @class EntryObject
---- @field state string
+--- @field state octo.IssueState
 --- @field isDraft boolean
---- @field stateReason string
+--- @field stateReason octo.IssueStateReason
 --- @field isAnswered boolean
 --- @field closed boolean
 
@@ -1712,9 +2002,10 @@ end
 -- Symbols found with "Telescope symbols"
 M.icons = {
   issue = {
-    open = { " ", "OctoGreen" },
+    open = { " ", "OctoGreen" },
     closed = { " ", "OctoPurple" },
     not_planned = { " ", "OctoGrey" },
+    duplicate = { " ", "OctoGrey" },
   },
   pull_request = {
     open = { " ", "OctoGreen" },
@@ -1723,9 +2014,10 @@ M.icons = {
     closed = { " ", "OctoRed" },
   },
   discussion = {
-    open = { " ", "OctoGrey" },
-    answered = { " ", "OctoGreen" },
-    closed = { " ", "OctoRed" },
+    answered = { " ", "OctoPurple" },
+    resolved = { " ", "OctoPurple" },
+    outdated = { " ", "OctoGrey" },
+    duplicate = { " ", "OctoGrey" },
   },
   notification = {
     issue = {
@@ -1740,14 +2032,18 @@ M.icons = {
       unread = { " ", "OctoBlue" },
       read = { " ", "OctoGrey" },
     },
+    release = {
+      unread = { " ", "OctoBlue" },
+      read = { " ", "OctoGrey" },
+    },
   },
   unknown = { " " },
 }
 
---- Get the icon for the entry
+--- Get the icon for issue or pull request entries
 ---@param entry Entry: The entry to get the icon for
 ---@return Icon: The icon for the entry
-function M.get_icon(entry)
+function M.get_issue_pr_icon(entry)
   local kind = entry.kind
 
   if kind == "issue" then
@@ -1758,6 +2054,8 @@ function M.get_icon(entry)
       return M.icons.issue.open
     elseif state == "CLOSED" and stateReason == "NOT_PLANNED" then
       return M.icons.issue.not_planned
+    elseif state == "CLOSED" and stateReason == "DUPLICATE" then
+      return M.icons.issue.duplicate
     elseif state == "CLOSED" then
       return M.icons.issue.closed
     end
@@ -1774,31 +2072,69 @@ function M.get_icon(entry)
     elseif state == "OPEN" then
       return M.icons.pull_request.open
     end
-  elseif kind == "discussion" then
-    local closed = entry.obj.closed
-    local isAnswered = entry.obj.isAnswered
-
-    if isAnswered ~= vim.NIL and isAnswered then
-      return M.icons.discussion.answered
-    elseif not closed then
-      return M.icons.discussion.open
-    else
-      return M.icons.discussion.closed
-    end
   end
 
   return M.icons.unknown
 end
 
---
-M.copy_url = function(url, register)
+--- Get the icon for discussion entries (for pickers)
+---@param entry Entry: The entry to get the icon for
+---@return Icon: The icon for the entry
+function M.get_discussion_icon(entry)
+  local closed = entry.obj.closed
+  local isAnswered = entry.obj.isAnswered
+  local stateReason = entry.obj.stateReason
+
+  if not closed then
+    return M.icons.notification.discussion.unread
+  elseif isAnswered ~= vim.NIL and isAnswered then
+    return M.icons.discussion.answered
+  elseif stateReason == "RESOLVED" then
+    return M.icons.discussion.resolved
+  elseif stateReason == "OUTDATED" then
+    return M.icons.discussion.outdated
+  elseif stateReason == "DUPLICATE" then
+    return M.icons.discussion.duplicate
+  else
+    return M.icons.discussion.answered
+  end
+end
+
+--- Get the icon for any entry (notifications, etc.)
+---@param entry Entry: The entry to get the icon for
+---@return Icon: The icon for the entry
+function M.get_icon(entry)
+  local kind = entry.kind
+
+  if kind == "issue" or kind == "pull_request" then
+    return M.get_issue_pr_icon(entry)
+  elseif kind == "discussion" then
+    return M.get_discussion_icon(entry)
+  end
+
+  return M.icons.unknown
+end
+
+---@param url string
+---@param register? string
+function M.copy_url(url, register)
   register = register or "+"
   vim.fn.setreg(register, url, "c")
   local message = register ~= "+" and "(" .. register .. " register)" or "to the system clipboard (+ register)"
   M.info("Copied '" .. url .. "' " .. message)
 end
 
-M.input = function(opts)
+---@param sha string
+---@param register? string
+function M.copy_sha(sha, register)
+  register = register or "+"
+  vim.fn.setreg(register, sha, "c")
+  local message = register ~= "+" and "(" .. register .. " register)" or "to the system clipboard (+ register)"
+  M.info("Copied SHA '" .. sha:sub(1, 7) .. "' " .. message)
+end
+
+---@param opts { prompt: string }
+function M.input(opts)
   vim.fn.inputsave()
   local value = vim.fn.input(opts)
   vim.fn.inputrestore()
@@ -1806,18 +2142,120 @@ M.input = function(opts)
   return value
 end
 
-M.get_current_buffer = function()
+---@return OctoBuffer?
+function M.get_current_buffer()
   local bufnr = vim.api.nvim_get_current_buf()
   return octo_buffers[bufnr]
 end
 
-M.count_discussion_replies = function(discussion)
+---@param discussion octo.Discussion
+function M.count_discussion_replies(discussion)
   local total_replies = 0
   for _, comment in ipairs(discussion.comments.nodes) do
     total_replies = total_replies + comment.replies.totalCount
   end
 
   return total_replies
+end
+
+---@param msg string
+function M.print_err(msg)
+  vim.api.nvim_echo({ { msg } }, true, { err = true })
+end
+
+---@param tbl table<any, any>
+---@param key any
+---@return any
+function M.pop_key(tbl, key)
+  local value = tbl[key]
+  tbl[key] = nil
+  return value
+end
+
+---Insert text under the current cursor position
+---@param text string
+---@return nil
+function M.put_text_under_cursor(text)
+  local bufnr = vim.api.nvim_get_current_buf()
+  local cursor_pos = vim.api.nvim_win_get_cursor(0)
+  vim.api.nvim_buf_set_lines(bufnr, cursor_pos[1], cursor_pos[1], false, vim.split(text, "\n"))
+end
+
+---@param data table
+---@return string
+local get_content_by_priority = function(data)
+  local priority = { "root", "docs", "github" }
+  for _, loc in ipairs(priority) do
+    if not M.is_blank(data[loc]) and not M.is_blank(data[loc].text) then
+      return data[loc].text
+    end
+  end
+  return ""
+end
+
+---@param repo string Full name of repository
+M.display_contributing_file = function(repo)
+  local owner, name = M.split_repo(repo)
+  gh.api.graphql {
+    query = queries.contributing_file,
+    F = { owner = owner, name = name },
+    jq = ".data.repository",
+    opts = {
+      cb = gh.create_callback {
+        success = function(data)
+          data = vim.json.decode(data)
+          local content = get_content_by_priority(data)
+
+          if M.is_blank(content) then
+            M.error("No CONTRIBUTING.md found for " .. repo)
+            return
+          end
+
+          local _, bufnr = require("octo.ui.window").create_centered_float {
+            header = "CONTRIBUTING.md",
+            content = vim.split(content, "\n"),
+          }
+
+          vim.bo[bufnr].filetype = "markdown"
+          vim.bo[bufnr].modifiable = false
+          vim.bo[bufnr].readonly = true
+        end,
+      },
+    },
+  }
+end
+
+---Populate the Octo search command with options
+---@param opts { include_current_repo: boolean, query: string? }
+function M.create_base_search_command(opts)
+  local cmd = ":Octo search "
+  if opts.include_current_repo then
+    local repo = M.get_remote_name()
+    if repo ~= nil then
+      cmd = cmd .. "repo:" .. repo .. " "
+    else
+      M.error "No remote found"
+    end
+  end
+  if opts.query then
+    cmd = cmd .. opts.query
+  end
+
+  vim.fn.feedkeys(vim.api.nvim_replace_termcodes(cmd, true, true, true), "n")
+end
+
+---@param str string
+---@return string
+function M.title_case(str)
+  return (str:gsub("(%a)([%w_'.]*)", function(first, rest)
+    return first:upper() .. rest:lower()
+  end))
+end
+
+---@param str string
+---@return string
+function M.remove_underscore(str)
+  return (str:gsub("_", " "))
 end
 
 return M

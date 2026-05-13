@@ -1,3 +1,4 @@
+---@diagnostic disable
 local entry_display = require "telescope.pickers.entry_display"
 local bubbles = require "octo.ui.bubbles"
 local utils = require "octo.utils"
@@ -7,7 +8,7 @@ local vim = vim
 local M = {}
 
 function M.gen_from_discussion(max_number)
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -51,7 +52,7 @@ function M.gen_from_discussion(max_number)
 end
 
 function M.gen_from_issue(max_number, print_repo)
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -137,7 +138,7 @@ function M.gen_from_git_commits()
     },
   }
 
-  local make_display = function(entry)
+  local function make_display(entry)
     return displayer {
       { entry.value:sub(1, 7), "TelescopeResultsNumber" },
       vim.split(entry.msg, "\n")[1],
@@ -157,6 +158,9 @@ function M.gen_from_git_commits()
       display = make_display,
       author = string.format("%s <%s>", entry.commit.author.name, entry.commit.author.email),
       date = entry.commit.author.date,
+      obj = {
+        url = entry.html_url,
+      },
     }
   end
 end
@@ -175,7 +179,7 @@ function M.gen_from_git_changed_files(opts)
     },
   }
 
-  local make_display = function(entry)
+  local function make_display(entry)
     return displayer {
       { entry.value:sub(1, 7), "TelescopeResultsNumber" },
       { entry.change.status, "OctoDetailsLabel" },
@@ -211,7 +215,7 @@ function M.gen_from_workflow_run()
 end
 
 function M.gen_from_review_thread(linenr_length)
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -249,14 +253,14 @@ function M.gen_from_review_thread(linenr_length)
   end
 end
 
-function M.gen_from_project()
-  local make_display = function(entry)
+function M.gen_from_project_v2()
+  local function make_display(entry)
     if not entry then
       return nil
     end
 
     local columns = {
-      { entry.project.name },
+      { entry.project.title },
     }
 
     local displayer = entry_display.create {
@@ -275,49 +279,16 @@ function M.gen_from_project()
     end
 
     return {
-      value = project.id,
-      ordinal = project.id .. " " .. project.name,
+      value = project.title,
+      ordinal = project.number .. " " .. project.title,
       display = make_display,
       project = project,
     }
   end
 end
 
-function M.gen_from_project_column()
-  local make_display = function(entry)
-    if not entry then
-      return nil
-    end
-
-    local columns = {
-      { entry.column.name },
-    }
-
-    local displayer = entry_display.create {
-      separator = " ",
-      items = {
-        { remaining = true },
-      },
-    }
-
-    return displayer(columns)
-  end
-
-  return function(column)
-    if not column or vim.tbl_isempty(column) then
-      return nil
-    end
-    return {
-      value = column.id,
-      ordinal = column.id .. " " .. column.name,
-      display = make_display,
-      column = column,
-    }
-  end
-end
-
 function M.gen_from_project_card()
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -355,7 +326,7 @@ end
 function M.gen_from_milestone(title_width, show_description)
   title_width = title_width or 10
 
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -398,7 +369,7 @@ function M.gen_from_milestone(title_width, show_description)
 end
 
 function M.gen_from_label()
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -432,7 +403,7 @@ function M.gen_from_label()
 end
 
 function M.gen_from_team()
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -478,7 +449,7 @@ function M.gen_from_user()
     return user.login .. user.name
   end
 
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -511,8 +482,10 @@ function M.gen_from_user()
   end
 end
 
-function M.gen_from_repo(max_nameWithOwner, max_forkCount, max_stargazerCount)
-  local make_display = function(entry)
+function M.gen_from_repo(max_nameWithOwner, max_forkCount, max_stargazerCount, include_fork)
+  include_fork = include_fork == nil and true or include_fork
+
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -534,22 +507,32 @@ function M.gen_from_repo(max_nameWithOwner, max_forkCount, max_stargazerCount)
       { "f:", "TelescopeResultsNumber" },
       { entry.obj.forkCount },
       { access_str },
-      { fork_str },
-      { entry.obj.description },
     }
+
+    if include_fork then
+      table.insert(columns, { fork_str })
+    end
+
+    table.insert(columns, { entry.obj.description })
+
+    local widths = {
+      { width = math.min(max_nameWithOwner, 50) },
+      { width = 2 },
+      { width = max_stargazerCount },
+      { width = 2 },
+      { width = max_forkCount },
+      { width = vim.fn.len "private" },
+    }
+
+    if include_fork then
+      table.insert(widths, { width = vim.fn.len "fork" })
+    end
+
+    table.insert(widths, { remaining = true })
 
     local displayer = entry_display.create {
       separator = " ",
-      items = {
-        { width = math.min(max_nameWithOwner, 50) },
-        { width = 2 },
-        { width = max_stargazerCount },
-        { width = 2 },
-        { width = max_forkCount },
-        { width = vim.fn.len "private" },
-        { width = vim.fn.len "fork" },
-        { remaining = true },
-      },
+      items = widths,
     }
 
     return displayer(columns)
@@ -577,7 +560,7 @@ function M.gen_from_repo(max_nameWithOwner, max_forkCount, max_stargazerCount)
 end
 
 function M.gen_from_gist()
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return
     end
@@ -634,7 +617,7 @@ function M.gen_from_gist()
 end
 
 function M.gen_from_octo_actions(width)
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -671,7 +654,7 @@ end
 
 function M.gen_from_notification(opts)
   opts = opts or { show_repo_info = false }
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -716,6 +699,8 @@ function M.gen_from_notification(opts)
         return "pull_request"
       elseif type == "Discussion" then
         return "discussion"
+      elseif type == "Release" then
+        return "release"
       end
       return "unknown"
     end)(notification.subject.type)
@@ -724,8 +709,22 @@ function M.gen_from_notification(opts)
       return nil
     end
     local ref = notification.subject.url:match "/(%d+)$"
+    local filename
+
+    if notification.kind == "issue" then
+      filename = utils.get_issue_uri(ref, notification.repository.full_name)
+    elseif notification.kind == "pull_request" then
+      filename = utils.get_pull_request_uri(ref, notification.repository.full_name)
+    elseif notification.kind == "discussion" then
+      filename = utils.get_discussion_uri(ref, notification.repository.full_name)
+    elseif notification.kind == "release" then
+      filename = utils.get_release_uri(ref, notification.repository.full_name)
+    else
+      filename = ""
+    end
 
     return {
+      filename = filename,
       value = ref,
       ordinal = notification.subject.title .. " " .. notification.repository.full_name .. " " .. ref,
       display = make_display,
@@ -739,7 +738,7 @@ function M.gen_from_notification(opts)
 end
 
 function M.gen_from_issue_templates()
-  local make_display = function(entry)
+  local function make_display(entry)
     if not entry then
       return nil
     end
@@ -770,6 +769,77 @@ function M.gen_from_issue_templates()
       ordinal = template.name .. " " .. template.about,
       display = make_display,
       template = template,
+    }
+  end
+end
+
+function M.gen_from_release(opts)
+  return function(entry)
+    entry.repo = opts.repo
+
+    local display = entry.name
+    if entry.tagName ~= display then
+      display = display .. " (" .. entry.tagName .. ")"
+    end
+
+    display = display .. " " .. utils.format_date(entry.createdAt)
+
+    return {
+      filename = utils.get_release_uri(entry.tagName, opts.repo),
+      value = entry.tagName,
+      display = display,
+      ordinal = display,
+      obj = entry,
+    }
+  end
+end
+
+---@param edits octo.UserContentEdit[]
+function M.gen_from_comment_edit(edits)
+  local max_author_width = 0
+  for _, edit in ipairs(edits) do
+    local login = edit.editor and edit.editor.login or "unknown"
+    if #login > max_author_width then
+      max_author_width = #login
+    end
+  end
+
+  local displayer = entry_display.create {
+    separator = " ",
+    items = {
+      { width = max_author_width },
+      { remaining = true },
+    },
+  }
+
+  local function abs_local_time(date_string)
+    local utc_ts = utils.parse_utc_date(date_string)
+    local tz_offset = os.difftime(os.time(), os.time(os.date "!*t" --[[@as osdateparam]]))
+    return os.date("%b %d %H:%M", utc_ts + tz_offset) --[[@as string]]
+  end
+
+  local function make_display(entry)
+    local edit = entry.obj
+    local editor = edit.editor and edit.editor.login or "unknown"
+    local abs_time = abs_local_time(edit.editedAt)
+    local rel_time = utils.format_date(edit.editedAt)
+    return displayer {
+      { editor, "OctoUser" },
+      { abs_time .. " (" .. rel_time .. ")", "OctoDate" },
+    }
+  end
+
+  return function(edit)
+    if not edit or vim.tbl_isempty(edit) then
+      return nil
+    end
+    local editor = edit.editor and edit.editor.login or "unknown"
+    local abs_time = abs_local_time(edit.editedAt)
+    return {
+      value = edit.id,
+      ordinal = editor .. " " .. abs_time .. " " .. utils.format_date(edit.editedAt),
+      display = make_display,
+      obj = edit,
     }
   end
 end

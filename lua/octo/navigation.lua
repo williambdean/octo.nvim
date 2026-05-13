@@ -1,5 +1,4 @@
 local gh = require "octo.gh"
-local graphql = require "octo.gh.graphql"
 local queries = require "octo.gh.queries"
 local utils = require "octo.utils"
 
@@ -12,9 +11,10 @@ Opens a url in your default browser, bypassing gh.
 
 @param url The url to open.
 ]]
+---@param url string
 function M.open_in_browser_raw(url)
-  local os_name = vim.loop.os_uname().sysname
-  local is_windows = vim.loop.os_uname().version:match "Windows"
+  local os_name = vim.uv.os_uname().sysname
+  local is_windows = vim.uv.os_uname().version:match "Windows"
 
   if os_name == "Darwin" then
     os.execute("open " .. url)
@@ -25,8 +25,11 @@ function M.open_in_browser_raw(url)
   end
 end
 
+---@param kind? "issue"|"pull_request"|"discussion"|"repo"|"gist"|"project"|"workflow_run"|"release"
+---@param repo? string|{ url: string }
+---@param number? integer|string
 function M.open_in_browser(kind, repo, number)
-  local cmd
+  local cmd ---@type string
   local remote = utils.get_remote_host()
   if not remote then
     utils.error "Cannot find repo remote host"
@@ -42,6 +45,7 @@ function M.open_in_browser(kind, repo, number)
         return
       end
       cmd = string.format("gh repo view --web %s", owner_repo)
+      ---@diagnostic disable-next-line: param-type-mismatch
       return pcall(vim.cmd, "silent !" .. cmd)
     end
     if buffer:isPullRequest() then
@@ -50,6 +54,17 @@ function M.open_in_browser(kind, repo, number)
       cmd = string.format("gh issue view --web -R %s/%s %d", remote, buffer.repo, buffer.number)
     elseif buffer:isRepo() then
       cmd = string.format("gh repo view --web %s/%s", remote, buffer.repo)
+    elseif buffer:isDiscussion() then
+      local url = buffer:discussion().url
+      M.open_in_browser_raw(url)
+      return
+    elseif buffer:isRelease() then
+      gh.release.view {
+        buffer:release().tagName,
+        repo = buffer.repo,
+        web = true,
+      }
+      return
     end
   else
     if kind == "pr" or kind == "pull_request" then
@@ -57,6 +72,7 @@ function M.open_in_browser(kind, repo, number)
     elseif kind == "issue" then
       cmd = string.format("gh issue view --web -R %s/%s %d", remote, repo, number)
     elseif kind == "repo" then
+      assert(repo, "repo is required")
       cmd = string.format("gh repo view --web %s", repo.url)
     elseif kind == "gist" then
       cmd = string.format("gh gist view --web %s", number)
@@ -64,13 +80,21 @@ function M.open_in_browser(kind, repo, number)
       cmd = string.format("gh project view --owner %s --web %s", repo, number)
     elseif kind == "workflow_run" then
       cmd = string.format("gh run view %s --web", number)
+    elseif kind == "release" then
+      gh.release.view {
+        number,
+        repo = repo,
+        web = true,
+      }
+      return
     end
   end
+  ---@diagnostic disable-next-line: param-type-mismatch
   pcall(vim.cmd, "silent !" .. cmd)
 end
 
 local function open_file_if_found(path, line)
-  local stat = vim.loop.fs_stat(path)
+  local stat = vim.uv.fs_stat(path)
   if stat and stat.type then
     vim.cmd("e " .. path)
     vim.api.nvim_win_set_cursor(0, { line, 0 })
@@ -81,6 +105,7 @@ end
 
 function M.go_to_file()
   local bufnr = vim.api.nvim_get_current_buf()
+  ---@type string?
   local path = ""
   local line = vim.api.nvim_win_get_cursor(0)[1]
   if utils.in_diff_window(bufnr) then
@@ -116,30 +141,12 @@ function M.go_to_issue()
   if not repo or not number then
     return
   end
-  local owner, name = utils.split_repo(repo)
-
-  gh.api.graphql {
-    query = queries.issue_kind,
-    fields = { owner = owner, name = name, number = number },
-    jq = ".data.repository.issueOrPullRequest.__typename",
-    opts = {
-      cb = gh.create_callback {
-        failure = vim.api.nvim_err_writeln,
-        success = function(kind)
-          if kind == "Issue" then
-            utils.get_issue(number, repo)
-          elseif kind == "PullRequest" then
-            utils.get_pull_request(number, repo)
-          end
-        end,
-      },
-    },
-  }
+  utils.open_buffer(repo, number)
 end
 
 function M.next_comment()
   local buffer = utils.get_current_buffer()
-  if buffer.kind then
+  if buffer and buffer.kind then
     local cursor = vim.api.nvim_win_get_cursor(0)
     local current_line = cursor[1]
     local lines = utils.get_sorted_comment_lines(buffer.bufnr)
@@ -150,6 +157,12 @@ function M.next_comment()
     if not lines or not current_line then
       return
     end
+
+    if #lines == 0 then
+      return
+    end
+
+    ---@type integer?
     local target
     if current_line < lines[1] + 1 then
       -- go to first comment
@@ -171,7 +184,7 @@ end
 
 function M.prev_comment()
   local buffer = utils.get_current_buffer()
-  if buffer.kind then
+  if buffer and buffer.kind then
     local cursor = vim.api.nvim_win_get_cursor(0)
     local current_line = cursor[1]
     local lines = utils.get_sorted_comment_lines(buffer.bufnr)
@@ -179,6 +192,12 @@ function M.prev_comment()
     if not lines or not current_line then
       return
     end
+
+    if #lines == 0 then
+      return
+    end
+
+    ---@type integer?
     local target
     if current_line > lines[#lines] + 2 then
       -- go to last comment

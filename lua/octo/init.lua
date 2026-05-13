@@ -12,13 +12,16 @@ local picker = require "octo.picker"
 local reviews = require "octo.reviews"
 local signs = require "octo.ui.signs"
 local window = require "octo.ui.window"
+local colors = require "octo.ui.colors"
 local writers = require "octo.ui.writers"
 local utils = require "octo.utils"
+local uri = require "octo.uri"
 local vim = vim
 
+---@type table<string, { number: integer, title: string }[]>
 _G.octo_repo_issues = {}
+---@type table<integer, OctoBuffer>
 _G.octo_buffers = {}
-_G.octo_colors_loaded = false
 
 local M = {}
 
@@ -34,6 +37,7 @@ function M.setup(user_config)
     return
   end
 
+  colors.setup()
   signs.setup()
   picker.setup()
   completion.setup()
@@ -78,38 +82,34 @@ end
 
 function M.save_buffer()
   local buffer = utils.get_current_buffer()
+  if not buffer then
+    return
+  end
   buffer:save()
 end
 
 ---@class ReloadOpts
 ---@field bufnr number
----@field verbose boolean
+---@field verbose? boolean
 
 --- Load issue/pr/repo buffer
----@param opts ReloadOpts
+---@param opts? ReloadOpts
 ---@return nil
 function M.load_buffer(opts)
   opts = opts or {}
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
   local cursor_pos = vim.api.nvim_win_get_cursor(0)
   local bufname = vim.fn.bufname(bufnr)
-  local repo, kind, number = string.match(bufname, "octo://(.+)/(.+)/(%d+)")
-  if not repo then
-    repo = string.match(bufname, "octo://(.+)/repo")
-    if repo then
-      kind = "repo"
-    end
-  end
-  if (kind == "issue" or kind == "pull") and not repo and not number then
-    vim.api.nvim_err_writeln("Incorrect buffer: " .. bufname)
-    return
-  elseif kind == "repo" and not repo then
-    vim.api.nvim_err_writeln("Incorrect buffer: " .. bufname)
+  local buffer_info = uri.parse(bufname)
+  if buffer_info == nil then
+    utils.print_err("Cannot parse buffer name: " .. bufname)
     return
   end
-  M.load(repo, kind, number, function(obj)
+  local repo, kind, id, hostname = buffer_info.repo, buffer_info.kind, buffer_info.id, buffer_info.hostname
+
+  M.load(repo, kind, id, hostname, function(obj)
     vim.api.nvim_buf_call(bufnr, function()
-      M.create_buffer(kind, obj, repo, false)
+      M.create_buffer(kind, obj, repo, false, hostname)
 
       -- get size of newly created buffer
       local lines = vim.api.nvim_buf_line_count(bufnr)
@@ -122,22 +122,28 @@ function M.load_buffer(opts)
       vim.api.nvim_win_set_cursor(0, new_cursor_pos)
 
       if opts.verbose then
-        utils.info(string.format("Loaded %s/%s/%d", repo, kind, number))
+        utils.info(string.format("Loaded %s/%s/%d", repo, kind, id))
       end
     end)
   end)
 end
 
-function M.load(repo, kind, number, cb)
+---@param repo string
+---@param kind octo.NodeKind
+---@param id? integer|string pull request, issue, or discussion number or release tag
+---@param hostname string|nil optional GitHub Enterprise hostname
+---@param cb fun(obj: octo.Issue|octo.PullRequest|octo.Discussion|octo.Release|octo.Repository): nil
+function M.load(repo, kind, id, hostname, cb)
   local owner, name = utils.split_repo(repo)
 
+  ---@type string, string, table<string, string|integer>
   local query, key, fields
   if kind == "pull" then
-    query = graphql("pull_request_query", owner, name, number, _G.octo_pv2_fragment)
+    query = graphql("pull_request_query", owner, name, id, _G.octo_pv2_fragment)
     key = "pullRequest"
     fields = {}
   elseif kind == "issue" then
-    query = graphql("issue_query", owner, name, number, _G.octo_pv2_fragment)
+    query = graphql("issue_query", owner, name, id, _G.octo_pv2_fragment)
     key = "issue"
     fields = {}
   elseif kind == "repo" then
@@ -145,22 +151,43 @@ function M.load(repo, kind, number, cb)
     fields = { owner = owner, name = name }
   elseif kind == "discussion" then
     query = queries.discussion
-    fields = { owner = owner, name = name, number = number }
+    fields = {
+      owner = owner,
+      name = name,
+      number = id --[[@as integer]],
+    }
+  elseif kind == "release" then
+    query = queries.release
+    fields = {
+      owner = owner,
+      name = name,
+      tag = id --[[@as string]],
+    }
   end
 
-  local load_buffer = function(output)
+  local function load_buffer(output)
     if kind == "pull" or kind == "issue" then
       local resp = utils.aggregate_pages(output, string.format("data.repository.%s.timelineItems.nodes", key))
+      ---@type octo.Issue|octo.PullRequest
       local obj = resp.data.repository[key]
       cb(obj)
     elseif kind == "repo" then
       local resp = vim.json.decode(output)
+      ---@type octo.Repository
       local obj = resp.data.repository
       cb(obj)
     elseif kind == "discussion" then
       local resp = utils.aggregate_pages(output, "data.repository.discussion.comments.nodes")
+      ---@type octo.Discussion
       local obj = resp.data.repository.discussion
       cb(obj)
+    elseif kind == "release" then
+      local resp = vim.json.decode(output)
+      ---@type octo.Release
+      local obj = resp.data.repository.release
+      cb(obj)
+    else
+      utils.error("Unknown kind: " .. kind)
     end
   end
 
@@ -169,14 +196,18 @@ function M.load(repo, kind, number, cb)
     fields = fields,
     paginate = true,
     jq = ".",
+    hostname = hostname,
     opts = {
-      cb = gh.create_callback { failure = vim.api.nvim_err_writeln, success = load_buffer },
+      cb = gh.create_callback { failure = utils.print_err, success = load_buffer },
     },
   }
 end
 
 function M.render_signs()
   local buffer = utils.get_current_buffer()
+  if not buffer then
+    return
+  end
   buffer:render_signs()
 end
 
@@ -186,38 +217,50 @@ function M.on_cursor_hold()
     return
   end
 
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local function is_stale()
+    local bufnr = vim.api.nvim_get_current_buf()
+    local current_cursor = vim.api.nvim_win_get_cursor(0)
+    return buffer.bufnr ~= bufnr or cursor[1] ~= current_cursor[1]
+  end
   -- reactions popup
   local id = buffer:get_reactions_at_cursor()
   if id then
-    local query = graphql("reactions_for_object_query", id)
-    gh.run {
-      args = { "api", "graphql", "-f", string.format("query=%s", query) },
-      cb = function(output, stderr)
-        if stderr and not utils.is_blank(stderr) then
-          vim.api.nvim_err_writeln(stderr)
-        elseif output then
-          local resp = vim.json.decode(output)
-          local reactions = {}
-          local reactionGroups = resp.data.node.reactionGroups
-          for _, reactionGroup in ipairs(reactionGroups) do
-            local users = reactionGroup.users.nodes
-            local logins = {}
-            for _, user in ipairs(users) do
-              table.insert(logins, user.login)
-            end
-            if #logins > 0 then
-              reactions[reactionGroup.content] = logins
-            end
+    gh.api.graphql {
+      query = queries.reactions_for_object,
+      F = { id = id },
+      opts = {
+        cb = function(output, stderr)
+          if is_stale() then
+            return
           end
-          local popup_bufnr = vim.api.nvim_create_buf(false, true)
-          local lines_count, max_length = writers.write_reactions_summary(popup_bufnr, reactions)
-          window.create_popup {
-            bufnr = popup_bufnr,
-            width = 4 + max_length,
-            height = 2 + lines_count,
-          }
-        end
-      end,
+          if stderr and not utils.is_blank(stderr) then
+            utils.print_err(stderr)
+          elseif output then
+            ---@type octo.queries.ReactionsForObject
+            local resp = vim.json.decode(output)
+            local reactions = {} ---@type table<string, string[]>
+            local reactionGroups = resp.data.node.reactionGroups
+            for _, reactionGroup in ipairs(reactionGroups) do
+              local users = reactionGroup.users.nodes
+              local logins = {} ---@type string[]
+              for _, user in ipairs(users) do
+                table.insert(logins, user.login)
+              end
+              if #logins > 0 then
+                reactions[reactionGroup.content] = logins
+              end
+            end
+            local popup_bufnr = vim.api.nvim_create_buf(false, true)
+            local lines_count, max_length = writers.write_reactions_summary(popup_bufnr, reactions)
+            window.create_popup {
+              bufnr = popup_bufnr,
+              width = 4 + max_length,
+              height = 2 + lines_count,
+            }
+          end
+        end,
+      },
     }
     return
   end
@@ -225,24 +268,35 @@ function M.on_cursor_hold()
   -- user popup
   local login = utils.extract_pattern_at_cursor(constants.USER_PATTERN)
   if login then
-    local query = graphql("user_profile_query", login)
-    gh.run {
-      args = { "api", "graphql", "-f", string.format("query=%s", query) },
-      cb = function(output, stderr)
-        if stderr and not utils.is_blank(stderr) then
-          vim.api.nvim_err_writeln(stderr)
-        elseif output then
-          local resp = vim.json.decode(output)
-          local user = resp.data.user
-          local popup_bufnr = vim.api.nvim_create_buf(false, true)
-          local lines, max_length = writers.write_user_profile(popup_bufnr, user)
-          window.create_popup {
-            bufnr = popup_bufnr,
-            width = 4 + max_length,
-            height = 2 + lines,
-          }
-        end
-      end,
+    if login:lower() == "copilot" then
+      return
+    end
+
+    gh.api.graphql {
+      query = queries.user_profile,
+      jq = ".data.user",
+      F = {
+        login = login --[[@as string]],
+      },
+      opts = {
+        cb = gh.create_callback {
+          failure = utils.print_err,
+          success = function(data)
+            if is_stale() then
+              return
+            end
+            ---@type octo.UserProfile
+            local user = vim.json.decode(data)
+            local popup_bufnr = vim.api.nvim_create_buf(false, true)
+            local lines, max_length = writers.write_user_profile(popup_bufnr, user)
+            window.create_popup {
+              bufnr = popup_bufnr,
+              width = 4 + max_length,
+              height = 2 + lines,
+            }
+          end,
+        },
+      },
     }
     return
   end
@@ -252,7 +306,10 @@ function M.on_cursor_hold()
   if not repo or not number then
     return
   end
-  local write_popup = function(data, write_summary)
+  ---@generic TData
+  ---@param data TData
+  ---@param write_summary fun(bufnr: integer, data: TData, opts: { max_length: integer }): integer
+  local function write_popup(data, write_summary)
     local popup_bufnr = vim.api.nvim_create_buf(false, true)
     local max_length = 80
     local lines = write_summary(popup_bufnr, data, { max_length = max_length })
@@ -263,25 +320,36 @@ function M.on_cursor_hold()
     }
   end
   local owner, name = utils.split_repo(repo)
-  local query = graphql("issue_summary_query", owner, name, number)
   gh.api.graphql {
-    query = query,
+    query = queries.issue_summary,
+    F = { owner = owner, name = name, number = number },
     jq = ".data.repository.issueOrPullRequest",
     opts = {
       cb = gh.create_callback {
         success = function(output)
+          if is_stale() then
+            return
+          end
+          ---@type octo.IssueOrPullRequestSummary
           local issue = vim.json.decode(output)
           write_popup(issue, writers.write_issue_summary)
         end,
         failure = function(_)
+          if is_stale() then
+            return
+          end
           gh.api.graphql {
             query = queries.discussion_summary,
             F = { owner = owner, name = name, number = number },
             jq = ".data.repository.discussion",
             opts = {
               cb = gh.create_callback {
-                failure = vim.api.nvim_err_writeln,
+                failure = utils.print_err,
                 success = function(output)
+                  if is_stale() then
+                    return
+                  end
+                  ---@type octo.DiscussionSummary
                   local discussion = vim.json.decode(output)
                   write_popup(discussion, writers.write_discussion_summary)
                 end,
@@ -294,17 +362,26 @@ function M.on_cursor_hold()
   }
 end
 
-function M.create_buffer(kind, obj, repo, create)
+---@param kind "repo"|"discussion"|"release"|"issue"|"pull_request"
+---@param obj octo.Issue|octo.PullRequest|octo.Discussion|octo.Release|octo.Repository the object to render
+---@param repo string repository full name like "owner/name"
+---@param create boolean whether to create a new buffer
+function M.create_buffer(kind, obj, repo, create, hostname)
   if not obj.id then
     utils.error("Cannot find " .. repo)
     return
   end
 
-  local bufnr
+  local bufnr ---@type integer
   if create then
     bufnr = vim.api.nvim_create_buf(true, false)
     vim.api.nvim_set_current_buf(bufnr)
-    vim.cmd(string.format("file octo://%s/%s/%d", repo, kind, obj.number))
+    -- Include hostname in buffer name if provided
+    if hostname then
+      vim.cmd(string.format("file octo://%s/%s/%s/%d", hostname, repo, kind, obj.number))
+    else
+      vim.cmd(string.format("file octo://%s/%s/%d", repo, kind, obj.number))
+    end
   else
     bufnr = vim.api.nvim_get_current_buf()
   end
@@ -322,11 +399,15 @@ function M.create_buffer(kind, obj, repo, create)
     octo_buffer:render_repo()
   elseif kind == "discussion" then
     octo_buffer:render_discussion()
+  elseif kind == "release" then
+    octo_buffer:render_release()
   else
     octo_buffer:render_issue()
     octo_buffer:async_fetch_taggable_users()
     octo_buffer:async_fetch_issues()
   end
+  utils.clear_history()
+  require("octo.polling").track_buffer(bufnr)
 end
 
 return M

@@ -1,13 +1,15 @@
+---@diagnostic disable
 --- Completions while using the search command
 --- https://docs.github.com/en/search-github/searching-on-github
 --- See https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/filtering-and-searching-issues-and-pull-requests
 local gh = require "octo.gh"
 local queries = require "octo.gh.queries"
 local utils = require "octo.utils"
+local config = require "octo.config"
 
 local M = {}
 
-local get_branches = function(repoWithOwner)
+local function get_branches(repoWithOwner)
   local opts = {
     "/repos/{owner}/{repo}/branches",
     jq = "map(.name)",
@@ -27,7 +29,7 @@ local get_branches = function(repoWithOwner)
   return vim.json.decode(output)
 end
 
-local get_labels = function(search, repo)
+local function get_labels(search, repo)
   local opts = {
     json = "name",
     jq = "map(.name)",
@@ -49,7 +51,7 @@ local get_labels = function(search, repo)
   return vim.json.decode(output)
 end
 
-local get_repos = function(owner, name)
+local function get_repos(owner, name)
   local query = name .. " owner:" .. owner
 
   local output = gh.api.graphql {
@@ -61,7 +63,7 @@ local get_repos = function(owner, name)
   return vim.json.decode(output)
 end
 
-local get_users = function(prompt)
+local function get_users(prompt)
   local output = gh.api.graphql {
     query = queries.search,
     f = { prompt = prompt, type = "USER" },
@@ -71,7 +73,7 @@ local get_users = function(prompt)
   return vim.json.decode(output)
 end
 
-local get_milestones = function(repoWithOwner)
+local function get_milestones(repoWithOwner)
   if utils.is_blank(repoWithOwner) then
     repoWithOwner = utils.get_remote_name()
   end
@@ -94,7 +96,7 @@ local get_milestones = function(repoWithOwner)
   return milestones
 end
 
-local get_languages = function()
+local function get_languages()
   local output = gh.api.get {
     "/languages",
     jq = "map(.name)",
@@ -103,7 +105,7 @@ local get_languages = function()
   return vim.json.decode(output)
 end
 
-local complete_language = function(argLead, cmdLine)
+local function complete_language(argLead, cmdLine)
   local desired_language = string.gsub(argLead, "language:", "")
   local languages = get_languages()
   local valid_languages = {}
@@ -119,7 +121,7 @@ local complete_language = function(argLead, cmdLine)
   return valid_languages
 end
 
-local get_categories = function(repoWithOwner)
+local function get_categories(repoWithOwner)
   if utils.is_blank(repoWithOwner) then
     repoWithOwner = utils.get_remote_name()
   end
@@ -142,7 +144,7 @@ local get_categories = function(repoWithOwner)
   return categories
 end
 
-local get_closest_valid = function(name, valid, argLead)
+local function get_closest_valid(name, valid, argLead)
   local desired = string.gsub(argLead, name .. ":", "")
   local valid_types = {}
   for _, type in ipairs(valid) do
@@ -157,7 +159,7 @@ local get_closest_valid = function(name, valid, argLead)
   return valid_types
 end
 
-local remove_through_colon = function(qualifier, value)
+local function remove_through_colon(qualifier, value)
   local pattern = ":"
   local start_index = string.find(value, pattern)
   if start_index then
@@ -166,7 +168,7 @@ local remove_through_colon = function(qualifier, value)
   return value
 end
 
-local create_complete_user = function(qualifier)
+local function create_complete_user(qualifier)
   return function(argLead, cmdLine)
     local partial_user = remove_through_colon(qualifier, argLead)
     local valid_users = { qualifier .. ":@me" }
@@ -186,7 +188,7 @@ local create_complete_user = function(qualifier)
   end
 end
 
-local complete_repo = function(argLead, cmdLine)
+local function complete_repo(argLead, cmdLine)
   local repoWithName = string.match(cmdLine, "repo:([%w%-%./_]+)")
   if utils.is_blank(repoWithName) then
     return {}
@@ -220,7 +222,7 @@ local complete_repo = function(argLead, cmdLine)
   return valid_repos
 end
 
-local create_complete_branch = function(qualifier)
+local function create_complete_branch(qualifier)
   return function(argLead, cmdLine)
     if vim.startswith(argLead, qualifier) then
       local repo = string.match(cmdLine, "repo:([%w%-%./_]+)")
@@ -242,7 +244,7 @@ local create_complete_branch = function(qualifier)
   end
 end
 
-local complete_milestone = function(argLead, cmdLine)
+local function complete_milestone(argLead, cmdLine)
   local repo = string.match(cmdLine, "repo:([%w%-%./_]+)")
 
   local desired_milestone = string.gsub(argLead, "milestone:", "")
@@ -260,7 +262,7 @@ local complete_milestone = function(argLead, cmdLine)
   return valid_milestones
 end
 
-local complete_category = function(argLead, cmdLine)
+local function complete_category(argLead, cmdLine)
   local repo = string.match(cmdLine, "repo:([%w%-%./_]+)")
 
   local desired_category = string.gsub(argLead, "category:", "")
@@ -291,7 +293,7 @@ local default_labels = {
   "wontfix",
 }
 
-local complete_label = function(argLead, cmdLine)
+local function complete_label(argLead, cmdLine)
   local repo = string.match(cmdLine, "repo:([%w%-%./_]+)")
 
   local desired_label = string.gsub(argLead, "label:", "")
@@ -316,6 +318,7 @@ local qualifiers = {
     "pr",
     "issue",
     "discussion",
+    "repository",
     "open",
     "closed",
     "merged",
@@ -330,6 +333,9 @@ local qualifiers = {
     "queued",
     "answered",
     "unanswered",
+    --- Repository related
+    "fork",
+    "sponsorable",
   },
   state = { "open", "closed" },
   reason = { "completed", "not planned" },
@@ -340,7 +346,16 @@ local qualifiers = {
   head = create_complete_branch "head",
   base = create_complete_branch "base",
   status = { "pending", "success", "failure" },
-  ["in"] = { "title", "body", "comments" },
+  ["in"] = {
+    "title",
+    "body",
+    "comments",
+    -- repository related
+    "readme",
+    "description",
+    "name",
+    "topics",
+  },
   no = { "label", "milestone", "assignee", "project" },
   --- User related
   author = create_complete_user "author",
@@ -371,17 +386,63 @@ local qualifiers = {
   --- Discussions
   ["answered-by"] = create_complete_user "answered-by",
   category = complete_category,
+  --- Repositories
+  "size",
+  "pushed",
+  "followers",
+  "forks",
+  "topic",
+  "topics",
+  "license",
+  fork = { "only" },
+  "stars",
+  mirror = { "true", "false" },
+  template = { "true", "false" },
+  has = { "funding-file" },
+  "good-first-issues",
+  "help-wanted-issues",
 }
 
 --- Complete function for search commands. This includes
 --- Octo search and Octo pr/issue/discussion search
 --- @param argLead string: The argument lead
 --- @param cmdLine string: The command line
-M.complete = function(argLead, cmdLine)
+--- @return string[]
+function M.complete(argLead, cmdLine)
+  local function resolve_qualifier(first, second)
+    return type(first) == "number" and second or first
+  end
+
+  local function resolve_action(qualifier, first, second)
+    local override = config.values.search.completion_overrides[qualifier]
+    if override ~= nil then
+      if type(override) == "function" then
+        return override
+      end
+      return function()
+        return get_closest_valid(qualifier, override, argLead)
+      end
+    end
+
+    if type(first) == "number" then
+      return function()
+        return {}
+      end
+    end
+
+    if type(second) == "function" then
+      return second
+    end
+
+    return function()
+      return get_closest_valid(qualifier, second, argLead)
+    end
+  end
+
   if not string.match(argLead, ":") then
     local valid = {}
     for first, second in pairs(qualifiers) do
-      local qualifier = type(first) == "number" and second or first
+      local qualifier = resolve_qualifier(first, second)
       if string.match(qualifier, argLead) then
         table.insert(valid, qualifier .. ":")
       end
@@ -392,23 +453,9 @@ M.complete = function(argLead, cmdLine)
   local expected_qualifier = string.match(argLead, "([^:]+):")
 
   for first, second in pairs(qualifiers) do
-    local qualifier, action
-    if type(first) == "number" then
-      qualifier = second
-      action = function()
-        return {}
-      end
-    else
-      qualifier = first
-      action = second
-      if type(action) == "table" then
-        action = function()
-          return get_closest_valid(qualifier, second, argLead)
-        end
-      end
-    end
-
+    local qualifier = resolve_qualifier(first, second)
     if qualifier == expected_qualifier then
+      local action = resolve_action(qualifier, first, second)
       return action(argLead, cmdLine)
     end
   end

@@ -1,14 +1,50 @@
 local vim = vim
 local M = {}
 
----@alias OctoMappingsWindow "issue" | "pull_request" | "review_thread" | "submit_win" | "review_diff" | "file_panel" | "repo" | "notification" | "runs"
+---@alias OctoMappingsWindow "issue" | "pull_request" | "review_thread" | "submit_win" | "review_diff" | "file_panel" | "repo" | "notification" | "runs" | "discussion"
 ---@alias OctoMappingsList { [string]: table}
----@alias OctoPickers "telescope" | "fzf-lua" | "snacks"
+---@alias OctoPickers "telescope" | "fzf-lua" | "snacks" | "default"
 ---@alias OctoSplit "right" | "left"
+---@alias OctoMergeMethod "squash" | "rebase" | "merge"
+
+---@class OctoPickerMapping
+---@field lhs string
+---@field desc string
+
+---@class OctoPickerMappings
+---@field open_in_browser OctoPickerMapping
+---@field copy_url OctoPickerMapping
+---@field checkout_pr OctoPickerMapping
+---@field merge_pr OctoPickerMapping
+
+-- Type for a single action definition within the array
+---@class OctoSnacksActionItem
+---@field name string -- Mandatory identifier for the action
+---@field fn function -- The function to execute
+---@field lhs? string -- Optional keybinding
+---@field desc? string -- Optional description
+---@field mode? string[] -- Optional modes (e.g., {"n", "i"})
+
+-- Type for the array of actions for a specific picker
+---@alias OctoSnacksActionList OctoSnacksActionItem[]
+
+---@class OctoPickerConfigSnacks
+---@field actions { -- Actions are now arrays of tables
+---    issues?: OctoSnacksActionList,
+---    pull_requests?: OctoSnacksActionList,
+---    notifications?: OctoSnacksActionList,
+---    issue_templates?: OctoSnacksActionList,
+---    search?: OctoSnacksActionList,
+---    changed_files?: OctoSnacksActionList,
+---    commits?: OctoSnacksActionList,
+---    review_commits?: OctoSnacksActionList,
+---  }
 
 ---@class OctoPickerConfig
----@field use_emojis boolean
----@field mappings table
+---@field use_emojis boolean -- Used by fzf-lua
+---@field mappings OctoPickerMappings
+---@field snacks OctoPickerConfigSnacks -- Snacks specific config
+---@field search_static boolean -- Whether to use static search results (true) or dynamic search (false)
 
 ---@class OctoConfigColors
 ---@field white string
@@ -60,6 +96,7 @@ local M = {}
 ---@class OctoConfigPR
 ---@field order_by OctoConfigOrderBy
 ---@field always_select_remote_on_create boolean
+---@field use_branch_name_as_title boolean
 
 ---@class OctoConfigOrderBy
 ---@field field string
@@ -68,11 +105,23 @@ local M = {}
 ---@class OctoMissingScopeConfig
 ---@field projects_v2 boolean
 
+---@class OctoConfigPoll
+---@field enabled boolean
+---@field interval number
+---@field notify_on_refresh boolean
+---@field notify_on_change boolean
+
+---@class OctoConfigDebug
+---@field notify_missing_timeline_items boolean
+
+---@class OctoConfigSearch
+---@field completion_overrides table<string, string[]|fun(argLead: string, cmdLine: string): string[]>
+
 ---@class OctoConfig Octo configuration settings
 ---@field picker OctoPickers
 ---@field picker_config OctoPickerConfig
 ---@field default_remote table
----@field default_merge_method string
+---@field default_merge_method OctoMergeMethod
 ---@field default_delete_branch boolean
 ---@field ssh_aliases {[string]:string}
 ---@field reaction_viewer_hint_icon string
@@ -80,11 +129,13 @@ local M = {}
 ---@field users string
 ---@field user_icon string
 ---@field ghost_icon string
+---@field copilot_icon string
+---@field dependabot_icon string
 ---@field comment_icon string
 ---@field outdated_icon string
 ---@field resolved_icon string
 ---@field timeline_marker string
----@field timeline_indent string
+---@field timeline_indent number
 ---@field use_timeline_icons boolean
 ---@field timeline_icons table
 ---@field right_bubble_delimiter string
@@ -94,7 +145,7 @@ local M = {}
 ---@field enable_builtin boolean
 ---@field snippet_context_lines number
 ---@field gh_cmd string
----@field gh_env table
+---@field gh_env (table<string, string|integer>)|(fun(): table<string, string|integer>)
 ---@field timeout number
 ---@field default_to_projects_v2 boolean
 ---@field suppress_missing_scope OctoMissingScopeConfig
@@ -109,81 +160,122 @@ local M = {}
 ---@field mappings_disable_default boolean
 ---@field discussions OctoConfigDiscussions
 ---@field notifications OctoConfigNotifications
+---@field poll OctoConfigPoll
+---@field search OctoConfigSearch
+---@field debug OctoConfigDebug
 
 --- Returns the default octo config values
 ---@return OctoConfig
 function M.get_default_values()
+  -- BEGIN_CONFIG
   return {
-    picker = "telescope",
+    picker = "telescope", -- or "fzf-lua" or "snacks" or "default"
     picker_config = {
-      use_emojis = false,
-      mappings = {
+      use_emojis = false, -- only used by "fzf-lua" picker for now
+      search_static = true, -- Whether to use static search results (true) or dynamic search (false)
+      mappings = { -- mappings for the pickers
         open_in_browser = { lhs = "<C-b>", desc = "open issue in browser" },
         copy_url = { lhs = "<C-y>", desc = "copy url to system clipboard" },
+        copy_sha = { lhs = "<C-e>", desc = "copy commit SHA to system clipboard" },
         checkout_pr = { lhs = "<C-o>", desc = "checkout pull request" },
         merge_pr = { lhs = "<C-r>", desc = "merge pull request" },
       },
+      snacks = { -- snacks specific config
+        -- Initialize actions as empty arrays
+        actions = { -- custom actions for specific snacks pickers (array of tables)
+          issues = { -- actions for the issues picker
+            -- { name = "my_issue_action", fn = function(picker, item) print("Issue action:", vim.inspect(item)) end, lhs = "<leader>a", desc = "My custom issue action" },
+          },
+          pull_requests = { -- actions for the pull requests picker
+            -- { name = "my_pr_action", fn = function(picker, item) print("PR action:", vim.inspect(item)) end, lhs = "<leader>b", desc = "My custom PR action" },
+          },
+          notifications = {}, -- actions for the notifications picker
+          issue_templates = {}, -- actions for the issue templates picker
+          search = {}, -- actions for the search picker
+          -- ... add actions for other pickers as needed
+          changed_files = {},
+          commits = {},
+          review_commits = {},
+        },
+      },
     },
-    default_remote = { "upstream", "origin" },
-    default_merge_method = "commit",
-    default_delete_branch = false,
-    ssh_aliases = {},
-    reaction_viewer_hint_icon = " ",
-    commands = {},
-    users = "search",
-    user_icon = " ",
-    ghost_icon = "󰊠 ",
+    default_remote = { "upstream", "origin" }, -- order to try remotes
+    default_merge_method = "merge", -- default merge method which should be used for both `Octo pr merge` and merging from picker, could be `merge`, `rebase` or `squash`
+    default_delete_branch = false, -- whether to delete branch when merging pull request with either `Octo pr merge` or from picker (can be overridden with `delete`/`nodelete` argument to `Octo pr merge`)
+    ssh_aliases = {}, -- SSH aliases. e.g. `ssh_aliases = {["github.com-work"] = "github.com"}`. The key part will be interpreted as an anchored Lua pattern.
+    reaction_viewer_hint_icon = " ", -- marker for user reactions
+    commands = {}, -- additional subcommands made available to `Octo` command
+    users = "search", -- Users for assignees or reviewers. Values: "search" | "mentionable" | "assignable"
+    user_icon = " ", -- user icon
+    ghost_icon = "󰊠 ", -- ghost icon
+    copilot_icon = " ", -- copilot icon
+    dependabot_icon = " ",
     comment_icon = "▎",
     outdated_icon = "󰅒 ",
     resolved_icon = " ",
     timeline_marker = " ",
-    timeline_indent = "2",
+    timeline_indent = 2,
     use_timeline_icons = true,
     timeline_icons = {
+      auto_squash = "  ",
+      blocking = "  ",
       commit_push = "  ",
+      comment_deleted = "  ",
+      duplicate = "  ",
+      force_push = "  ",
+      draft = "  ",
+      ready = " ",
       commit = "  ",
+      deployed = "  ",
+      issue_type = "  ",
       label = "  ",
-      reference = " ",
+      reference = "  ",
+      project = "  ",
       connected = "  ",
       subissue = "  ",
       cross_reference = "  ",
+      transferred = "  ",
       parent_issue = "  ",
+      head_ref = "  ",
       pinned = "  ",
       milestone = "  ",
       renamed = "  ",
+      automatic_base_change_succeeded = "  ",
+      base_ref_changed = "  ",
       merged = { "  ", "OctoPurple" },
       closed = {
         closed = { "  ", "OctoRed" },
         completed = { "  ", "OctoPurple" },
-        not_planned = { "  ", "OctoGrey" },
-        duplicate = { "  ", "OctoGrey" },
+        not_planned = { "  ", "OctoWhite" },
+        duplicate = { "  ", "OctoWhite" },
       },
       reopened = { "  ", "OctoGreen" },
       assigned = "  ",
+      locked = "  ",
       review_requested = "  ",
     },
-    right_bubble_delimiter = "",
-    left_bubble_delimiter = "",
-    github_hostname = "",
-    use_local_fs = false,
-    enable_builtin = false,
-    snippet_context_lines = 4,
-    gh_cmd = "gh",
-    gh_env = {},
-    timeout = 5000,
-    default_to_projects_v2 = false,
+    right_bubble_delimiter = "", -- bubble delimiter
+    left_bubble_delimiter = "", -- bubble delimiter
+    github_hostname = "", -- GitHub Enterprise host
+    use_local_fs = false, -- use local files on right side of reviews
+    enable_builtin = false, -- shows a list of builtin actions when no action is provided
+    snippet_context_lines = 4, -- number of lines around commented lines
+    gh_cmd = "gh", -- Command to use when calling Github CLI
+    gh_env = {}, -- extra environment variables to pass on to GitHub CLI, can be a table or function returning a table
+    timeout = 5000, -- timeout for requests between the remote server
+    default_to_projects_v2 = false, -- use projects v2 for the `Octo card ...` command by default. Both legacy and v2 commands are available under `Octo cardlegacy ...` and `Octo cardv2 ...` respectively.
     suppress_missing_scope = {
       projects_v2 = false,
     },
     ui = {
-      use_signcolumn = false,
-      use_statuscolumn = true,
+      use_signcolumn = false, -- show "modified" marks on the sign column
+      use_statuscolumn = true, -- show "modified" marks on the status column
       use_foldtext = true,
     },
     issues = {
-      order_by = {
-        field = "CREATED_AT",
-        direction = "DESC",
+      order_by = { -- criteria to sort results of `Octo issue list`
+        field = "CREATED_AT", -- either COMMENTS, CREATED_AT or UPDATED_AT (https://docs.github.com/en/graphql/reference/enums#issueorderfield)
+        direction = "DESC", -- either DESC or ASC (https://docs.github.com/en/graphql/reference/enums#orderdirection)
       },
     },
     discussions = {
@@ -193,11 +285,11 @@ function M.get_default_values()
       },
     },
     notifications = {
-      current_repo_only = false,
+      current_repo_only = false, -- show notifications for current repo only
     },
     reviews = {
-      auto_show_threads = true,
-      focus = "right",
+      auto_show_threads = true, -- automatically show comment threads on cursor move
+      focus = "right", -- focus right buffer on diff open
     },
     runs = {
       icons = {
@@ -210,17 +302,18 @@ function M.get_default_values()
       },
     },
     pull_requests = {
-      order_by = {
-        field = "CREATED_AT",
-        direction = "DESC",
+      order_by = { -- criteria to sort the results of `Octo pr list`
+        field = "CREATED_AT", -- either COMMENTS, CREATED_AT or UPDATED_AT (https://docs.github.com/en/graphql/reference/enums#issueorderfield)
+        direction = "DESC", -- either DESC or ASC (https://docs.github.com/en/graphql/reference/enums#orderdirection)
       },
-      always_select_remote_on_create = false,
+      always_select_remote_on_create = false, -- always give prompt to select base remote repo when creating PRs
+      use_branch_name_as_title = false, -- sets branch name to be the name for the PR
     },
     file_panel = {
-      size = 10,
-      use_icons = true,
+      size = 10, -- changed files panel rows
+      use_icons = true, -- use web-devicons in file panel (if false, nvim-web-devicons does not need to be installed)
     },
-    colors = {
+    colors = { -- used for highlight groups (see Colors section below)
       white = "#ffffff",
       grey = "#2A354C",
       black = "#000000",
@@ -234,12 +327,17 @@ function M.get_default_values()
       dark_blue = "#0366d6",
       purple = "#6f42c1",
     },
-    mappings_disable_default = false,
+    mappings_disable_default = false, -- disable default mappings if true, but will still adapt user mappings
     mappings = {
       discussion = {
+        discussion_options = { lhs = "<CR>", desc = "show discussion options" },
+        open_in_browser = { lhs = "<C-b>", desc = "open discussion in browser" },
         copy_url = { lhs = "<C-y>", desc = "copy url to system clipboard" },
         add_comment = { lhs = "<localleader>ca", desc = "add comment" },
+        add_reply = { lhs = "<localleader>cr", desc = "add reply" },
         delete_comment = { lhs = "<localleader>cd", desc = "delete comment" },
+        comment_edits = { lhs = "<localleader>ce", desc = "show comment edit history" },
+        reference_in_new_issue = { lhs = "<localleader>ri", desc = "reference comment in new issue" },
         add_label = { lhs = "<localleader>la", desc = "add label" },
         remove_label = { lhs = "<localleader>ld", desc = "remove label" },
         next_comment = { lhs = "]c", desc = "go to next comment" },
@@ -257,9 +355,13 @@ function M.get_default_values()
         expand_step = { lhs = "o", desc = "expand workflow step" },
         open_in_browser = { lhs = "<C-b>", desc = "open workflow run in browser" },
         refresh = { lhs = "<C-r>", desc = "refresh workflow" },
+        rerun = { lhs = "<C-o>", desc = "rerun workflow" },
+        rerun_failed = { lhs = "<C-f>", desc = "rerun failed workflow" },
+        cancel = { lhs = "<C-x>", desc = "cancel workflow" },
         copy_url = { lhs = "<C-y>", desc = "copy url to system clipboard" },
       },
       issue = {
+        issue_options = { lhs = "<CR>", desc = "show issue options" },
         close_issue = { lhs = "<localleader>ic", desc = "close issue" },
         reopen_issue = { lhs = "<localleader>io", desc = "reopen issue" },
         list_issues = { lhs = "<localleader>il", desc = "list open issues on same repo" },
@@ -273,7 +375,10 @@ function M.get_default_values()
         remove_label = { lhs = "<localleader>ld", desc = "remove label" },
         goto_issue = { lhs = "<localleader>gi", desc = "navigate to a local repo issue" },
         add_comment = { lhs = "<localleader>ca", desc = "add comment" },
+        add_reply = { lhs = "<localleader>cr", desc = "add reply" },
         delete_comment = { lhs = "<localleader>cd", desc = "delete comment" },
+        comment_edits = { lhs = "<localleader>ce", desc = "show comment edit history" },
+        reference_in_new_issue = { lhs = "<localleader>ri", desc = "reference comment in new issue" },
         next_comment = { lhs = "]c", desc = "go to next comment" },
         prev_comment = { lhs = "[c", desc = "go to previous comment" },
         react_hooray = { lhs = "<localleader>rp", desc = "add/remove 🎉 reaction" },
@@ -286,10 +391,23 @@ function M.get_default_values()
         react_confused = { lhs = "<localleader>rc", desc = "add/remove 😕 reaction" },
       },
       pull_request = {
+        pr_options = { lhs = "<CR>", desc = "show PR options" },
         checkout_pr = { lhs = "<localleader>po", desc = "checkout PR" },
         merge_pr = { lhs = "<localleader>pm", desc = "merge commit PR" },
         squash_and_merge_pr = { lhs = "<localleader>psm", desc = "squash and merge PR" },
         rebase_and_merge_pr = { lhs = "<localleader>prm", desc = "rebase and merge PR" },
+        merge_pr_queue = {
+          lhs = "<localleader>pq",
+          desc = "merge commit PR and add to merge queue (Merge queue must be enabled in the repo)",
+        },
+        squash_and_merge_queue = {
+          lhs = "<localleader>psq",
+          desc = "squash and add to merge queue (Merge queue must be enabled in the repo)",
+        },
+        rebase_and_merge_queue = {
+          lhs = "<localleader>prq",
+          desc = "rebase and add to merge queue (Merge queue must be enabled in the repo)",
+        },
         list_commits = { lhs = "<localleader>pc", desc = "list PR commits" },
         list_changed_files = { lhs = "<localleader>pf", desc = "list PR changed files" },
         show_pr_diff = { lhs = "<localleader>pd", desc = "show PR diff" },
@@ -299,8 +417,10 @@ function M.get_default_values()
         reopen_issue = { lhs = "<localleader>io", desc = "reopen PR" },
         list_issues = { lhs = "<localleader>il", desc = "list open issues on same repo" },
         reload = { lhs = "<C-r>", desc = "reload PR" },
+        approve_pr = { lhs = "<leader>qa", desc = "approve PR" },
         open_in_browser = { lhs = "<C-b>", desc = "open PR in browser" },
         copy_url = { lhs = "<C-y>", desc = "copy url to system clipboard" },
+        copy_sha = { lhs = "<C-e>", desc = "copy commit SHA to system clipboard" },
         goto_file = { lhs = "gf", desc = "go to file" },
         add_assignee = { lhs = "<localleader>aa", desc = "add assignee" },
         remove_assignee = { lhs = "<localleader>ad", desc = "remove assignee" },
@@ -309,7 +429,10 @@ function M.get_default_values()
         remove_label = { lhs = "<localleader>ld", desc = "remove label" },
         goto_issue = { lhs = "<localleader>gi", desc = "navigate to a local repo issue" },
         add_comment = { lhs = "<localleader>ca", desc = "add comment" },
+        add_reply = { lhs = "<localleader>cr", desc = "add reply" },
         delete_comment = { lhs = "<localleader>cd", desc = "delete comment" },
+        comment_edits = { lhs = "<localleader>ce", desc = "show comment edit history" },
+        reference_in_new_issue = { lhs = "<localleader>ri", desc = "reference comment in new issue" },
         next_comment = { lhs = "]c", desc = "go to next comment" },
         prev_comment = { lhs = "[c", desc = "go to previous comment" },
         react_hooray = { lhs = "<localleader>rp", desc = "add/remove 🎉 reaction" },
@@ -328,14 +451,19 @@ function M.get_default_values()
       review_thread = {
         goto_issue = { lhs = "<localleader>gi", desc = "navigate to a local repo issue" },
         add_comment = { lhs = "<localleader>ca", desc = "add comment" },
+        add_reply = { lhs = "<localleader>cr", desc = "add reply" },
         add_suggestion = { lhs = "<localleader>sa", desc = "add suggestion" },
         delete_comment = { lhs = "<localleader>cd", desc = "delete comment" },
+        comment_edits = { lhs = "<localleader>ce", desc = "show comment edit history" },
+        reference_in_new_issue = { lhs = "<localleader>ri", desc = "reference comment in new issue" },
         next_comment = { lhs = "]c", desc = "go to next comment" },
         prev_comment = { lhs = "[c", desc = "go to previous comment" },
         select_next_entry = { lhs = "]q", desc = "move to next changed file" },
         select_prev_entry = { lhs = "[q", desc = "move to previous changed file" },
         select_first_entry = { lhs = "[Q", desc = "move to first changed file" },
         select_last_entry = { lhs = "]Q", desc = "move to last changed file" },
+        select_next_unviewed_entry = { lhs = "]u", desc = "move to next unviewed file" },
+        select_prev_unviewed_entry = { lhs = "[u", desc = "move to previous unviewed file" },
         close_review_tab = { lhs = "<C-c>", desc = "close review tab" },
         react_hooray = { lhs = "<localleader>rp", desc = "add/remove 🎉 reaction" },
         react_heart = { lhs = "<localleader>rh", desc = "add/remove ❤️ reaction" },
@@ -349,10 +477,10 @@ function M.get_default_values()
         unresolve_thread = { lhs = "<localleader>rT", desc = "unresolve PR thread" },
       },
       submit_win = {
-        approve_review = { lhs = "<C-a>", desc = "approve review", mode = { "n", "i" } },
-        comment_review = { lhs = "<C-m>", desc = "comment review", mode = { "n", "i" } },
-        request_changes = { lhs = "<C-r>", desc = "request changes review", mode = { "n", "i" } },
-        close_review_tab = { lhs = "<C-c>", desc = "close review tab", mode = { "n", "i" } },
+        approve_review = { lhs = "<C-a>", desc = "approve review", mode = { "n" } },
+        comment_review = { lhs = "<C-m>", desc = "comment review", mode = { "n" } },
+        request_changes = { lhs = "<C-r>", desc = "request changes review", mode = { "n" } },
+        close_review_tab = { lhs = "<C-c>", desc = "close review tab", mode = { "n" } },
       },
       review_diff = {
         submit_review = { lhs = "<localleader>vs", desc = "submit review" },
@@ -367,9 +495,13 @@ function M.get_default_values()
         select_prev_entry = { lhs = "[q", desc = "move to previous changed file" },
         select_first_entry = { lhs = "[Q", desc = "move to first changed file" },
         select_last_entry = { lhs = "]Q", desc = "move to last changed file" },
+        select_next_unviewed_entry = { lhs = "]u", desc = "move to next unviewed file" },
+        select_prev_unviewed_entry = { lhs = "[u", desc = "move to previous unviewed file" },
         close_review_tab = { lhs = "<C-c>", desc = "close review tab" },
         toggle_viewed = { lhs = "<localleader><space>", desc = "toggle viewer viewed state" },
         goto_file = { lhs = "gf", desc = "go to file" },
+        copy_sha = { lhs = "<C-e>", desc = "copy commit SHA to system clipboard" },
+        review_commits = { lhs = "<localleader>C", desc = "review PR commits" },
       },
       file_panel = {
         submit_review = { lhs = "<localleader>vs", desc = "submit review" },
@@ -384,15 +516,42 @@ function M.get_default_values()
         select_prev_entry = { lhs = "[q", desc = "move to previous changed file" },
         select_first_entry = { lhs = "[Q", desc = "move to first changed file" },
         select_last_entry = { lhs = "]Q", desc = "move to last changed file" },
+        select_next_unviewed_entry = { lhs = "]u", desc = "move to next unviewed file" },
+        select_prev_unviewed_entry = { lhs = "[u", desc = "move to previous unviewed file" },
         close_review_tab = { lhs = "<C-c>", desc = "close review tab" },
         toggle_viewed = { lhs = "<localleader><space>", desc = "toggle viewer viewed state" },
+        review_commits = { lhs = "<localleader>C", desc = "review PR commits" },
       },
       notification = {
         read = { lhs = "<localleader>nr", desc = "mark notification as read" },
+        done = { lhs = "<localleader>nd", desc = "mark notification as done" },
+        unsubscribe = { lhs = "<localleader>nu", desc = "unsubscribe from notifications" },
       },
-      repo = {},
+      repo = {
+        repo_options = { lhs = "<CR>", desc = "show repo options" },
+        create_issue = { lhs = "<localleader>ic", desc = "create issue" },
+        create_discussion = { lhs = "<localleader>dc", desc = "create discussion" },
+        contributing_guidelines = { lhs = "<localleader>cg", desc = "view contributing guidelines" },
+        open_in_browser = { lhs = "<C-b>", desc = "open repo in browser" },
+      },
+      release = {
+        open_in_browser = { lhs = "<C-b>", desc = "open release in browser" },
+      },
+    },
+    poll = {
+      enabled = false, -- opt-in polling for remote changes
+      interval = 10000, -- polling interval in milliseconds (default: 10s)
+      notify_on_refresh = true, -- notify when a buffer is auto-refreshed
+      notify_on_change = true, -- notify when remote changed but buffer has local edits
+    },
+    search = {
+      completion_overrides = {}, -- key is a qualifier, value is an array table or a function returning a table
+    },
+    debug = {
+      notify_missing_timeline_items = false,
     },
   }
+  -- END_CONFIG
 end
 
 M.values = M.get_default_values()
@@ -458,14 +617,52 @@ function M.validate_config()
   end
 
   local function validate_pickers()
-    validate_string_enum(config.picker, "picker", { "telescope", "fzf-lua", "snacks" })
+    validate_string_enum(config.picker, "picker", { "telescope", "fzf-lua", "snacks", "default" })
 
     if not validate_type(config.picker_config, "picker_config", "table") then
       return
     end
 
     validate_type(config.picker_config.use_emojis, "picker_config.use_emojis", "boolean")
-    validate_type(config.picker_config.mappings, "picker_config.mappings", "table")
+    validate_type(config.picker_config.search_static, "picker_config.search_static", "boolean")
+    if validate_type(config.picker_config.mappings, "picker_config.mappings", "table") then
+      ---@diagnostic disable-next-line: no-unknown
+      for action, map in pairs(config.picker_config.mappings) do
+        if validate_type(map, string.format("picker_config.mappings.%s", action), "table") then
+          validate_type(map.lhs, string.format("picker_config.mappings.%s.lhs", action), "string")
+          validate_type(map.desc, string.format("picker_config.mappings.%s.desc", action), "string")
+        end
+      end
+    end
+
+    -- Snacks specific validation
+    if validate_type(config.picker_config.snacks, "picker_config.snacks", "table") then
+      -- Validate actions (new array structure)
+      if validate_type(config.picker_config.snacks.actions, "picker_config.snacks.actions", "table") then -- Optional table
+        ---@diagnostic disable-next-line: no-unknown
+        for picker_type, actions_array in pairs(config.picker_config.snacks.actions) do
+          local base_name = string.format("picker_config.snacks.actions.%s", picker_type)
+          if validate_type(actions_array, base_name, "table") then -- Should be an array (table)
+            for i, action_item in ipairs(actions_array) do
+              local item_name = string.format("%s[%d]", base_name, i)
+              if validate_type(action_item, item_name, "table") then
+                -- Validate mandatory fields
+                validate_type(action_item.name, item_name .. ".name", "string")
+                validate_type(action_item.fn, item_name .. ".fn", "function")
+                -- Validate optional fields
+                validate_type(action_item.lhs, item_name .. ".lhs", "string")
+                validate_type(action_item.desc, item_name .. ".desc", "string")
+                if validate_type(action_item.mode, item_name .. ".mode", "table") then -- Optional mode table
+                  for j, mode_val in ipairs(action_item.mode) do
+                    validate_type(mode_val, string.format("%s.mode[%d]", item_name, j), "string")
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
   local function validate_aliases()
@@ -505,6 +702,7 @@ function M.validate_config()
       validate_type(config.pull_requests.order_by.direction, "pull_requests.order_by.direction", "string")
     end
     validate_type(config.pull_requests.always_select_remote_on_create, "always_select_remote_on_create", "boolean")
+    validate_type(config.pull_requests.use_branch_name_as_title, "use_branch_name_as_title", "boolean")
   end
 
   local function validate_notifications()
@@ -522,12 +720,36 @@ function M.validate_config()
     end
   end
 
+  local function validate_poll()
+    if not validate_type(config.poll, "poll", "table") then
+      return
+    end
+    validate_type(config.poll.enabled, "poll.enabled", "boolean")
+    validate_type(config.poll.interval, "poll.interval", "number")
+    validate_type(config.poll.notify_on_refresh, "poll.notify_on_refresh", "boolean")
+    validate_type(config.poll.notify_on_change, "poll.notify_on_change", "boolean")
+  end
+
+  local function validate_debug()
+    if not validate_type(config.debug, "debug", "table") then
+      return
+    end
+    validate_type(config.debug.notify_missing_timeline_items, "debug.notify_missing_timeline_items", "boolean")
+  end
+
   if validate_type(config, "base config", "table") then
     validate_type(config.use_local_fs, "use_local_fs", "boolean")
     validate_type(config.enable_builtin, "enable_builtin", "boolean")
     validate_type(config.snippet_context_lines, "snippet_context_lines", "number")
     validate_type(config.timeout, "timeout", "number")
     validate_type(config.default_to_projects_v2, "default_to_projects_v2", "boolean")
+    if validate_type(config.search, "search", "table") then
+      if validate_type(config.search.completion_overrides, "search.completion_overrides", "table") then
+        for name, value in pairs(config.search.completion_overrides) do
+          validate_type(value, "search.completion_overrides." .. name, { "table", "function" })
+        end
+      end
+    end
     if validate_type(config.suppress_missing_scope, "suppress_missing_scope", "table") then
       validate_type(config.suppress_missing_scope.projects_v2, "suppress_missing_scope.projects_v2", "boolean")
     end
@@ -537,26 +759,30 @@ function M.validate_config()
     validate_string_enum(config.users, "users", { "search", "mentionable", "assignable" })
     validate_type(config.user_icon, "user_icon", "string")
     validate_type(config.ghost_icon, "ghost_icon", "string")
+    validate_type(config.copilot_icon, "copilot_icon", "string")
     validate_type(config.comment_icon, "comment_icon", "string")
     validate_type(config.outdated_icon, "outdated_icon", "string")
     validate_type(config.resolved_icon, "resolved_icon", "string")
     validate_type(config.timeline_marker, "timeline_marker", "string")
-    validate_type(config.timeline_indent, "timeline_indent", "string")
+    validate_type(config.timeline_indent, "timeline_indent", "number")
     validate_type(config.right_bubble_delimiter, "right_bubble_delimiter", "string")
     validate_type(config.left_bubble_delimiter, "left_bubble_delimiter", "string")
     validate_type(config.github_hostname, "github_hostname", "string")
     if validate_type(config.default_remote, "default_remote", "table") then
+      ---@diagnostic disable-next-line: no-unknown
       for _, v in ipairs(config.default_remote) do
         validate_type(v, "remote", "string")
       end
     end
     validate_type(config.default_merge_method, "default_merge_method", "string")
+    validate_string_enum(config.default_merge_method, "default_merge_method", { "merge", "rebase", "squash" })
     if validate_type(config.ui, "ui", "table") then
       validate_type(config.ui.use_signcolumn, "ui.use_signcolumn", "boolean")
       validate_type(config.ui.use_statuscolumn, "ui.use_statuscolumn", "boolean")
       validate_type(config.ui.use_foldtext, "ui.use_foldtext", "boolean")
     end
     if validate_type(config.colors, "colors", "table") then
+      ---@diagnostic disable-next-line: no-unknown
       for k, v in pairs(config.colors) do
         validate_type(v, string.format("colors.%s", k), "string")
       end
@@ -573,6 +799,8 @@ function M.validate_config()
     validate_aliases()
     validate_pickers()
     validate_mappings()
+    validate_poll()
+    validate_debug()
   end
 
   return errors
@@ -591,9 +819,12 @@ function M.setup(opts)
         review_diff = {},
         file_panel = {},
         repo = {},
+        release = {},
       }
     end
-    M.values = vim.tbl_deep_extend("force", M.values, opts)
+    -- Use deep extend. For arrays ('actions' here), 'force' mode usually replaces the whole array,
+    -- which is the desired behavior - users define the full list of actions they want.
+    M.values = vim.tbl_deep_extend("force", M.values, opts or {})
   end
   local config_errs = M.validate_config()
   if vim.tbl_count(config_errs) > 0 then

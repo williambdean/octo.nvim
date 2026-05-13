@@ -1,8 +1,15 @@
 local config = require "octo.config"
 local fragments = require "octo.gh.fragments"
+local queries = require "octo.gh.queries"
+local mutations = require "octo.gh.mutations"
 local _, Job = pcall(require, "plenary.job")
 local vim = vim
 
+---@class octo.GH
+---@field api octo.GH.api
+---@field [string] {
+---  [string]: (fun(opts?: { opts?: RunOpts, [string]: any }): string?, string?),
+---}
 local M = {}
 
 local headers = {
@@ -12,6 +19,7 @@ local headers = {
   "application/vnd.github.bane-preview+json",
 }
 
+---@type table<string, string|integer>
 local env_vars = {
   PATH = vim.env["PATH"],
   GH_CONFIG_DIR = vim.env["GH_CONFIG_DIR"],
@@ -27,6 +35,7 @@ local env_vars = {
   https_proxy = vim.env["https_proxy"],
   no_proxy = vim.env["no_proxy"],
   SSH_AUTH_SOCK = vim.env["SSH_AUTH_SOCK"],
+  DBUS_SESSION_BUS_ADDRESS = vim.env["DBUS_SESSION_BUS_ADDRESS"],
 }
 
 local function get_env()
@@ -38,25 +47,28 @@ local function get_env()
       env = vim.tbl_deep_extend("force", env, computed_env)
     end
   elseif type(gh_env) == "table" then
+    ---@diagnostic disable-next-line: no-unknown
     env = vim.tbl_deep_extend("force", env, gh_env)
   end
 
   return env
 end
 
--- uses GH to get the name of the authenticated user
+---uses GH to get the name of the authenticated user
+---@param remote_hostname string?
 function M.get_user_name(remote_hostname)
   if remote_hostname == nil then
     remote_hostname = require("octo.utils").get_remote_host()
   end
 
+  ---@diagnostic disable-next-line: missing-fields
   local job = Job:new {
     enable_recording = true,
     command = config.values.gh_cmd,
     args = { "auth", "status", "--hostname", remote_hostname },
     env = get_env(),
   }
-  job:sync()
+  job:sync(config.values.timeout)
   local stderr = table.concat(job:stderr_result(), "\n")
   local stdout = table.concat(job:result(), "\n")
   -- Newer versions of the gh cli have a different message. See #467
@@ -74,8 +86,9 @@ function M.get_user_name(remote_hostname)
   end
 end
 
-local scopes = {}
+local scopes = {} ---@type string[]
 
+---@param test_scopes string[]
 function M.has_scope(test_scopes)
   for _, test_scope in ipairs(test_scopes) do
     if vim.tbl_contains(scopes, test_scope) then
@@ -87,7 +100,11 @@ function M.has_scope(test_scopes)
 end
 
 function M.setup()
+  fragments.setup()
+  queries.setup()
+  mutations.setup()
   _G.octo_pv2_fragment = ""
+  ---@diagnostic disable-next-line: missing-fields
   Job:new({
     enable_recording = true,
     command = config.values.gh_cmd,
@@ -112,7 +129,9 @@ function M.setup()
   }):start()
 end
 
---- Create a callback function for the job
+---Create a callback function for the job
+---@param opts? { success?: fun(output: string): nil; failure?: fun(stderr: string): nil }
+---@return fun(output: string, stderr: string): nil
 function M.create_callback(opts)
   opts = opts or {}
 
@@ -131,16 +150,41 @@ function M.create_callback(opts)
 end
 
 ---@class RunOpts
----@field args table
----@field mode string
----@field cb fun(stdout: string, stderr: string)
----@field stream_cb fun(stdout: string, stderr: string)
----@field headers table
----@field hostname string
+---@field args? string[]
+---@field mode? "sync" | "async"
+---@field cb? fun(stdout: string, stderr: string, status: integer)
+---@field stream_cb? fun(stdout: string, stderr: string)
+---@field headers? string[]
+---@field hostname? string
+---@field debug? boolean
+---@field [string] any
+
+---Collect paginated `gh api --paginate` output into a JSON array, replicating
+---the `--slurp` flag introduced in gh CLI v2.29.0. Older distributions (e.g.
+---Debian stable) ship versions that predate this flag, causing octo to hang on
+---"Loading..." because the gh call errors immediately and never resolves.
+---`gh api --paginate` emits each page as a compact JSON value on its own line,
+---so splitting on newlines and re-wrapping produces the same result as --slurp.
+---@param output string raw stdout from `gh api --paginate`
+---@return string JSON array of all pages
+local function native_slurp(output)
+  local pages = {}
+  for line in (output .. "\n"):gmatch "([^\n]+)\n?" do
+    line = vim.trim(line)
+    if #line > 0 then
+      local ok, decoded = pcall(vim.json.decode, line)
+      if ok then
+        table.insert(pages, decoded)
+      end
+    end
+  end
+  return vim.json.encode(pages)
+end
 
 ---Run a gh command
 ---@param opts RunOpts
----@return string[]|nil
+---@return string? output
+---@return string? stderr
 local function run(opts)
   if not Job then
     return
@@ -155,10 +199,26 @@ local function run(opts)
   opts = opts or {}
   local conf = config.values
   local mode = opts.mode or "async"
+
+  -- Strip --slurp and handle it natively so octo works with gh CLI < 2.29.0.
+  local do_slurp = false
+  local filtered_args = {}
+  for _, arg in ipairs(opts.args) do
+    if arg == "--slurp" then
+      do_slurp = true
+    else
+      table.insert(filtered_args, arg)
+    end
+  end
+  opts.args = filtered_args
   local hostname = ""
   if opts.args[1] == "api" then
     table.insert(opts.args, "-H")
     table.insert(opts.args, "Accept: " .. table.concat(headers, ";"))
+    if opts.args[2] == "graphql" then
+      table.insert(opts.args, "-H")
+      table.insert(opts.args, "X-Github-Next-Global-ID: 1")
+    end
     if not require("octo.utils").is_blank(opts.hostname) then
       hostname = opts.hostname
     elseif not require("octo.utils").is_blank(conf.github_hostname) then
@@ -178,6 +238,12 @@ local function run(opts)
     end
   end
 
+  local env = get_env()
+  if opts.debug then
+    env.GH_DEBUG = "1"
+  end
+
+  ---@diagnostic disable-next-line: missing-fields
   local job = Job:new {
     enable_recording = true,
     command = config.values.gh_cmd,
@@ -187,24 +253,32 @@ local function run(opts)
         opts.stream_cb(data, err)
       end
     end),
-    on_exit = vim.schedule_wrap(function(j_self, _, _)
+    on_exit = vim.schedule_wrap(function(j_self, status, _)
       if mode == "async" and opts.cb then
         local output = table.concat(j_self:result(), "\n")
+        if do_slurp then
+          output = native_slurp(output)
+        end
         local stderr = table.concat(j_self:stderr_result(), "\n")
-        opts.cb(output, stderr)
+        opts.cb(output, stderr, status)
       end
     end),
-    env = get_env(),
+    env = env,
   }
   if mode == "sync" then
     job:sync(conf.timeout)
-    return table.concat(job:result(), "\n"), table.concat(job:stderr_result(), "\n")
+    local output = table.concat(job:result(), "\n")
+    if do_slurp then
+      output = native_slurp(output)
+    end
+    return output, table.concat(job:stderr_result(), "\n")
   else
     job:start()
   end
 end
 
-local create_flag = function(key)
+---@param key string
+local function create_flag(key)
   if #key == 1 then
     return "-" .. key
   else
@@ -212,12 +286,38 @@ local create_flag = function(key)
   end
 end
 
+---@param args string[]
+---@param flag string
+---@param parameter string
+---@param key string
+---@param value any
+function M.insert_input(args, flag, parameter, key, value)
+  if type(value) == "boolean" then
+    value = tostring(value)
+  end
+
+  if type(value) == "table" then
+    for k, v in
+      pairs(value --[[@as table<any, any>]])
+    do
+      local new_parameter = type(key) == "number" and parameter .. "[]" or parameter .. "[" .. key .. "]"
+      M.insert_input(args, flag, new_parameter, k, v)
+    end
+  elseif type(key) == "number" then
+    table.insert(args, flag)
+    table.insert(args, parameter .. "[]=" .. value)
+  else
+    table.insert(args, flag)
+    table.insert(args, parameter .. "[" .. key .. "]=" .. value)
+  end
+end
+
 ---Insert the options into the args table
----@param args table the arguments table
----@param options table the options to insert
----@param replace table|nil key value pairs to replace in the key of the options
----@return table the updated args table
-M.insert_args = function(args, options, replace)
+---@param args string[] the arguments table
+---@param options table<any, any> the options to insert
+---@param replace? table<string, string> key value pairs to replace in the key of the options
+---@return string[] new_args the updated args table
+function M.insert_args(args, options, replace)
   replace = replace or {}
 
   for key, value in pairs(options) do
@@ -231,11 +331,14 @@ M.insert_args = function(args, options, replace)
       local flag = create_flag(key)
 
       if type(value) == "table" then
-        for k, v in pairs(value) do
+        for k, v in
+          pairs(value --[[@as table<any, any>]])
+        do
           if type(v) == "table" then
-            for _, vv in ipairs(v) do
-              table.insert(args, flag)
-              table.insert(args, k .. "[]=" .. vv)
+            for kk, vv in
+              pairs(v --[[@as table<any, any>]])
+            do
+              M.insert_input(args, flag, k, kk, vv)
             end
           elseif type(v) == "boolean" then
             if v then
@@ -262,18 +365,18 @@ M.insert_args = function(args, options, replace)
 end
 
 ---@class GraphQLOpts
----@field query string|nil
----@field fields table|nil
----@field paginate boolean|nil
----@field slurp boolean|nil
----@field F table|nil field
----@field f table|nil raw-field
----@field jq string|nil
+---@field query? string
+---@field fields? table
+---@field paginate? boolean
+---@field slurp? boolean
+---@field F? table field
+---@field f? table<string, any> raw-field
+---@field jq? string
 
 ---Create the arguments for the graphql query
 ---@param opts GraphQLOpts
 ---@return table|nil
-M.create_graphql_opts = function(opts)
+function M.create_graphql_opts(opts)
   -- add query to the existing raw-field
   local f = opts.f or {}
   local query = opts.query or f.query
@@ -297,11 +400,16 @@ M.create_graphql_opts = function(opts)
 end
 
 --- The gh.api commands
+---@class octo.GH.api
 M.api = {}
 
+---@class ApiGraphqlOpts: GraphQLOpts
+---@field opts? RunOpts
+
 ---Run a graphql query
----@param opts table the options for the graphql query
----@return table|nil
+---@param opts? ApiGraphqlOpts the options for the graphql query
+---@return string? output
+---@return string? stderr
 function M.api.graphql(opts)
   opts = opts or {}
   local run_opts = opts.opts or {}
@@ -325,23 +433,33 @@ function M.api.graphql(opts)
     stream_cb = run_opts.stream_cb,
     headers = run_opts.headers,
     hostname = run_opts.hostname,
+    debug = run_opts.debug,
   }
 end
 
+---Mapping between format keys and their values
+---@alias FormatTable table<string, string | number>
+
 ---Format the endpoint with the format table
 ---@param endpoint string the endpoint to format
----@param format table<key, value> the format table
-local format_endpoint = function(endpoint, format)
+---@param format FormatTable the format table
+local function format_endpoint(endpoint, format)
   for key, value in pairs(format) do
     endpoint = endpoint:gsub("{" .. key .. "}", value)
   end
   return endpoint
 end
 
----@param method string the rest method
----@param opts table the options for the rest command
----@return table|nil
-M.create_rest_args = function(method, opts)
+---@alias Method "GET"|"POST"|"PATCH"|"DELETE"|"PUT"
+
+---@class CreateRestArgsOpts
+---@field [1] string The endpoint to call
+---@field format FormatTable?
+
+---@param method Method? the rest method
+---@param opts CreateRestArgsOpts the options for the rest command
+---@return string[]|nil
+function M.create_rest_args(method, opts)
   local format = opts.format or {}
 
   local endpoint = opts[1]
@@ -358,14 +476,19 @@ M.create_rest_args = function(method, opts)
   end
 
   opts.format = nil
-  opts.opts = nil
-  return M.insert_args(args, opts)
+  return M.insert_args(args, opts, { ["_"] = "-" })
 end
 
+---@class RestOpts : CreateRestArgsOpts
+---@field opts? RunOpts
+
 ---Run a rest command
-local rest = function(method, opts)
+---@param method Method? the rest method
+---@param opts RestOpts
+local function rest(method, opts)
   local run_opts = opts.opts or {}
 
+  opts.opts = nil
   local args = M.create_rest_args(method, opts)
   if not args then
     local utils = require "octo.utils"
@@ -380,26 +503,32 @@ local rest = function(method, opts)
     stream_cb = run_opts.stream_cb,
     headers = run_opts.headers,
     hostname = run_opts.hostname,
+    debug = run_opts.debug,
   }
 end
 
-M.api.get = function(opts)
+---@param opts RestOpts
+function M.api.get(opts)
   return rest("GET", opts)
 end
 
-M.api.post = function(opts)
+---@param opts RestOpts
+function M.api.post(opts)
   return rest("POST", opts)
 end
 
-M.api.patch = function(opts)
+---@param opts RestOpts
+function M.api.patch(opts)
   return rest("PATCH", opts)
 end
 
-M.api.delete = function(opts)
+---@param opts RestOpts
+function M.api.delete(opts)
   return rest("DELETE", opts)
 end
 
-M.api.put = function(opts)
+---@param opts RestOpts
+function M.api.put(opts)
   return rest("PUT", opts)
 end
 
@@ -410,7 +539,7 @@ setmetatable(M.api, {
   end,
 })
 
-local create_subcommand = function(command)
+local function create_subcommand(command)
   local subcommand = {}
   subcommand.command = command
 
@@ -422,10 +551,12 @@ local create_subcommand = function(command)
       end
     end,
     __index = function(t, key)
-      return function(opts)
+      return function(opts) ---@param opts? { opts?: RunOpts }
         opts = opts or {}
 
         local run_opts = opts.opts or {}
+
+        key = string.gsub(key, "_", "-")
 
         local args = {
           t.command,
@@ -442,6 +573,7 @@ local create_subcommand = function(command)
           stream_cb = run_opts.stream_cb,
           headers = run_opts.headers,
           hostname = run_opts.hostname,
+          debug = run_opts.debug,
         }
       end
     end,

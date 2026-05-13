@@ -1,68 +1,54 @@
 local utils = require "octo.utils"
 local M = {}
 
-function M.create_border_header_float(opts)
-  local outer_winid, outer_bufnr
-  outer_bufnr = vim.api.nvim_create_buf(false, true)
-  local outer = {}
-  local line_fill = string.rep("─", opts.width - 2 * opts.border_width)
-  table.insert(outer, string.format("┌%s┐", line_fill))
-  if opts.header then
-    local trimmed_header = string.sub(opts.header, 1, opts.width - 2 * opts.border_width - 2 * opts.padding)
-    local fill =
-      string.rep(" ", opts.width - 2 * opts.padding - 2 * opts.border_width - vim.fn.strdisplaywidth(trimmed_header))
-    table.insert(outer, string.format("│ %s%s │", trimmed_header, fill))
-    table.insert(outer, string.format("├%s┤", line_fill))
-    for _ = 1, opts.height - 2 * opts.border_width - 2 * opts.header_height do
-      table.insert(outer, string.format("│%s│", string.rep(" ", opts.width - 2 * opts.border_width)))
-    end
-  else
-    for _ = 1, opts.height - 2 * opts.border_width do
-      table.insert(outer, string.format("│%s│", line_fill))
-    end
+---@class octo.BorderHeaderFloatOpts
+---@field content? string[]
+---@field width integer
+---@field border_width integer
+---@field padding integer
+---@field header string?
+---@field header_height integer
+---@field height integer
+---@field y_offset integer
+---@field x_offset integer
+---@field enter? boolean
+
+---@param opts octo.BorderHeaderFloatOpts
+function M.create_floating_window(opts)
+  local winid, bufnr
+  bufnr = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, opts.content or {})
+  local border = "rounded"
+  if vim.o.winborder ~= "" and vim.o.winborder ~= "none" then
+    border = tostring(vim.o.winborder)
   end
-  table.insert(outer, string.format("└%s┘", line_fill))
-  vim.api.nvim_buf_set_lines(outer_bufnr, 0, -1, false, outer)
-  outer_winid = vim.api.nvim_open_win(outer_bufnr, false, {
+  winid = vim.api.nvim_open_win(bufnr, opts.enter or false, {
     relative = "editor",
+    title = opts.header,
+    border = border,
     row = opts.y_offset,
     col = opts.x_offset,
     width = opts.width,
     height = opts.height,
-    focusable = false,
-  })
-  vim.api.nvim_buf_set_option(outer_bufnr, "modifiable", false)
-  vim.api.nvim_win_set_option(outer_winid, "foldcolumn", "0")
-  vim.api.nvim_win_set_option(outer_winid, "signcolumn", "no")
-  vim.api.nvim_win_set_option(outer_winid, "number", false)
-  vim.api.nvim_win_set_option(outer_winid, "relativenumber", false)
-  vim.api.nvim_win_set_option(outer_winid, "cursorline", false)
-  return outer_winid
-end
-
-function M.create_content_float(opts)
-  local bufnr = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, opts.content or {})
-  local winid = vim.api.nvim_open_win(bufnr, true, {
-    relative = "editor",
-    row = opts.header and (opts.y_offset + 2 * opts.border_width + opts.header_height)
-      or (opts.y_offset + opts.border_width),
-    col = opts.x_offset + opts.border_width + opts.padding,
-    width = opts.width - 2 * opts.border_width - 2 * opts.padding,
-    height = opts.header and (opts.height - 3 * opts.border_width - 2 * opts.header_height)
-      or (opts.height - 2 * opts.border_width),
     focusable = true,
   })
-  vim.api.nvim_win_set_option(winid, "previewwindow", true)
-  vim.api.nvim_win_set_option(winid, "foldcolumn", "0")
-  vim.api.nvim_win_set_option(winid, "signcolumn", "no")
-  vim.api.nvim_win_set_option(winid, "number", false)
-  vim.api.nvim_win_set_option(winid, "relativenumber", false)
-  vim.api.nvim_win_set_option(winid, "cursorline", false)
+  vim.bo[bufnr].modifiable = true
+  vim.wo[winid].foldcolumn = "0"
+  vim.wo[winid].signcolumn = "no"
+  vim.wo[winid].number = false
+  vim.wo[winid].relativenumber = false
+  vim.wo[winid].cursorline = false
   return winid, bufnr
 end
 
----@param opts table
+---@class octo.CenteredFloatOpts
+---@field x_percent? number
+---@field y_percent? number
+---@field header? string
+---@field content? string[]
+---@field enter? boolean
+
+---@param opts? octo.CenteredFloatOpts
 ---@return integer winid
 ---@return integer bufnr
 function M.create_centered_float(opts)
@@ -87,57 +73,65 @@ function M.create_centered_float(opts)
     end
   end
   -- calculate window height/width
-  opts.border_width = 1
-  opts.padding = 1
-  opts.header_height = 1
+  local border_width = 1
+  local padding = 1
+  local header_height = 1
+  local width ---@type integer
+  local height ---@type integer
   if max_line > 0 then
     -- pre-defined content
-    opts.width = math.min(vim_width * 0.9, max_line + 2 * opts.padding + 2 * opts.border_width)
+    width = math.min(vim_width * 0.9, max_line + 2 * padding + 2 * border_width)
     if opts.header then
-      opts.height = math.min(vim_height, 3 * opts.border_width + opts.header_height + #opts.content) + 1
+      height = math.min(vim_height, 3 * border_width + header_height + #opts.content) + 1
     else
-      opts.height = math.min(vim_height, 2 * opts.border_width + #opts.content) + 1
+      height = math.min(vim_height, 2 * border_width + #opts.content) + 1
     end
 
-    opts.width = math.floor(opts.width)
-    opts.height = math.floor(opts.height)
+    width = math.floor(width)
+    height = math.floor(height)
   else
-    opts.width = math.floor(vim_width * opts.x_percent)
-    opts.height = math.floor(vim_height * opts.y_percent)
+    width = math.floor(vim_width * opts.x_percent)
+    height = math.floor(vim_height * opts.y_percent)
   end
   -- calculate offsets
-  opts.x_offset = math.floor((vim_width - opts.width) / 2)
-  opts.y_offset = math.floor((vim_height - opts.height) / 2)
+  local x_offset = math.floor((vim_width - width) / 2)
+  local y_offset = math.floor((vim_height - height) / 2)
 
-  -- outer win (header + border)
-  local outer_winid = M.create_border_header_float(opts)
-
-  -- content win
-  local winid, bufnr = M.create_content_float(opts)
-
-  -- window binding
-  local aucmd = string.format(
-    "autocmd BufLeave,BufDelete <buffer=%d> :lua require('octo.ui.window').try_close_wins(%d, %d)",
-    bufnr,
-    winid,
-    outer_winid
-  )
-  vim.cmd(aucmd)
+  -- floating window
+  local winid, bufnr = M.create_floating_window {
+    content = opts.content,
+    width = width,
+    border_width = border_width,
+    padding = padding,
+    header = opts.header,
+    header_height = header_height,
+    height = height,
+    y_offset = y_offset,
+    x_offset = x_offset,
+    enter = opts.enter,
+  }
 
   -- mappings
   local mapping_opts = { script = true, silent = true, noremap = true, buffer = bufnr, desc = "Close window" }
   vim.keymap.set("n", "<C-c>", function()
-    require("octo.ui.window").try_close_wins(winid, outer_winid)
+    require("octo.ui.window").try_close_wins(winid)
   end, mapping_opts)
   return winid, bufnr
 end
 
+---@param ... integer
 function M.try_close_wins(...)
   for _, win_id in ipairs { ... } do
     pcall(vim.api.nvim_win_close, win_id, true)
   end
 end
 
+---@class octo.PopupOpts
+---@field width? number
+---@field height? number
+---@field bufnr integer
+
+---@param opts? octo.PopupOpts
 function M.create_popup(opts)
   local current_bufnr = vim.api.nvim_get_current_buf()
   opts = opts or {}
@@ -178,10 +172,10 @@ function M.create_popup(opts)
     width = opts.width,
     height = opts.height,
   })
-  vim.api.nvim_win_set_option(border_winid, "foldcolumn", "0")
-  vim.api.nvim_win_set_option(border_winid, "signcolumn", "no")
-  vim.api.nvim_win_set_option(border_winid, "number", false)
-  vim.api.nvim_win_set_option(border_winid, "relativenumber", false)
+  vim.wo[border_winid].foldcolumn = "0"
+  vim.wo[border_winid].signcolumn = "no"
+  vim.wo[border_winid].number = false
+  vim.wo[border_winid].relativenumber = false
 
   utils.close_preview_autocmd({ "CursorMoved", "CursorMovedI", "WinLeave" }, border_winid, { current_bufnr })
   utils.close_preview_autocmd({ "CursorMoved", "CursorMovedI", "WinLeave" }, popup_winid, { current_bufnr })
